@@ -137,6 +137,13 @@ func main() {
 	flag.Parse()
 	applyConfig(*cfgPath)
 
+	// PSK может приходить через env (клиентское приложение не пишет его в ini plaintext).
+	if *psk == "" {
+		if env := os.Getenv("VEIL_PSK"); env != "" {
+			*psk = env
+		}
+	}
+
 	if *psk == "" {
 		log.Fatal("veil-client: -psk is required")
 	}

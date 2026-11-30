@@ -173,6 +173,8 @@ namespace Veil
                     Log("sha-test: " + ShaCheck(pp.Length > 0 ? pp[0] : "", pp.Length > 1 ? pp[1] : ""));
                     return;
                 }
+                string storeTest = ArgOf(Environment.GetCommandLineArgs(), "--store-test=");
+                if (storeTest.Length > 0) { Log("store-test: " + (Store.RoundTripTest() ? "OK" : "FAIL")); return; }
                 string ksCycle = ArgOf(Environment.GetCommandLineArgs(), "--ks-cycle=");
                 if (ksCycle.Length > 0)
                 {
@@ -252,10 +254,18 @@ namespace Veil
                 // текущий список серверов берём из действующего пула
                 string ini = Path.Combine(Engine.Dir, "veil.ini");
                 string mainPsk = "";
-                foreach (string l in File.ReadAllLines(ini))
+                string iniServer = "";
+                if (File.Exists(ini))
+                    foreach (string l in File.ReadAllLines(ini))
+                    {
+                        int e2 = l.IndexOf('=');
+                        if (e2 > 0 && l.Substring(0, e2).Trim() == "server") iniServer = l.Substring(e2 + 1).Trim();
+                    }
+                // PSK берём из зашифрованного хранилища профилей (в ini его больше нет)
+                foreach (Profile pr in Store.Load())
                 {
-                    int e2 = l.IndexOf('=');
-                    if (e2 > 0 && l.Substring(0, e2).Trim() == "psk") mainPsk = l.Substring(e2 + 1).Trim();
+                    if (pr.Server == iniServer) { mainPsk = pr.Psk; break; }
+                    if (mainPsk.Length == 0) mainPsk = pr.Psk;
                 }
                 string used;
                 PoolDoc doc = PoolClient.Fetch(new[] { poolUrl }, mainPsk, "", PoolClient.PublicKeyB64, out used);
@@ -493,13 +503,41 @@ namespace Veil
     static class Store
     {
         static string File2 { get { return Path.Combine(Engine.Dir, "profiles.txt"); } }
+        static readonly byte[] Magic = Encoding.ASCII.GetBytes("VEILDP1\n");
 
-        public static List<Profile> Load()
+        static bool HasMagic(byte[] b)
+        {
+            if (b.Length < Magic.Length) return false;
+            for (int i = 0; i < Magic.Length; i++) if (b[i] != Magic[i]) return false;
+            return true;
+        }
+
+        public static List<Profile> Load() { return LoadFrom(File2); }
+        public static void Save(List<Profile> list) { SaveTo(File2, list); }
+
+        // Файл шифруется DPAPI (CurrentUser). Legacy plaintext распознаётся и мигрирует.
+        public static List<Profile> LoadFrom(string path)
         {
             List<Profile> list = new List<Profile>();
-            if (!File.Exists(File2)) return list;
-            foreach (string line in File.ReadAllLines(File2))
+            if (!File.Exists(path)) return list;
+            byte[] raw = File.ReadAllBytes(path);
+            string text;
+            bool legacy;
+            if (HasMagic(raw))
             {
+                byte[] enc = new byte[raw.Length - Magic.Length];
+                Array.Copy(raw, Magic.Length, enc, 0, enc.Length);
+                text = Encoding.UTF8.GetString(System.Security.Cryptography.ProtectedData.Unprotect(enc, null, System.Security.Cryptography.DataProtectionScope.CurrentUser));
+                legacy = false;
+            }
+            else
+            {
+                text = Encoding.UTF8.GetString(raw);
+                legacy = true;
+            }
+            foreach (string line0 in text.Split('\n'))
+            {
+                string line = line0.TrimEnd('\r');
                 if (line.Trim().Length == 0) continue;
                 string[] f = line.Split('\t');
                 Profile p = Codec.ToProfile(f[0]);
@@ -520,10 +558,11 @@ namespace Veil
                 if (f.Length > 8) p.City = f[8].Trim();
                 list.Add(p);
             }
+            if (legacy) SaveTo(path, list);   // миграция plaintext -> DPAPI
             return list;
         }
 
-        public static void Save(List<Profile> list)
+        public static void SaveTo(string path, List<Profile> list)
         {
             StringBuilder sb = new StringBuilder();
             foreach (Profile p in list)
@@ -531,7 +570,40 @@ namespace Veil
                               "\t" + p.Sub + "\t" + p.Server +
                               "\t" + (p.Ports == null ? "" : string.Join(",", Array.ConvertAll(p.Ports, x => x.ToString()))) +
                               "\t" + p.City);
-            File.WriteAllText(File2, sb.ToString(), new UTF8Encoding(false));
+            byte[] enc = System.Security.Cryptography.ProtectedData.Protect(Encoding.UTF8.GetBytes(sb.ToString()), null, System.Security.Cryptography.DataProtectionScope.CurrentUser);
+            using (FileStream fs = File.Create(path))
+            {
+                fs.Write(Magic, 0, Magic.Length);
+                fs.Write(enc, 0, enc.Length);
+            }
+        }
+
+        // round-trip + миграция: на диске шифр (psk не виден), данные совпадают, legacy перешифровывается
+        public static bool RoundTripTest()
+        {
+            string tmp = Path.Combine(Path.GetTempPath(), "veil-store-test-" + Guid.NewGuid().ToString("N") + ".txt");
+            try
+            {
+                string key = ServerSetup.Encode("example.com:443|example.com|chrome|test-psk-123", "");
+                Profile p = Codec.ToProfile(key);
+                if (p == null) return false;
+                p.Cc = "DE"; p.Country = "Germany"; p.ExitIp = "203.0.113.9";
+                p.Sub = "s1"; p.City = "Frankfurt"; p.Ports = new int[] { 443, 8443 };
+                List<Profile> a = new List<Profile>(); a.Add(p);
+                SaveTo(tmp, a);
+                byte[] raw = File.ReadAllBytes(tmp);
+                bool encrypted = HasMagic(raw) && Encoding.UTF8.GetString(raw).IndexOf("test-psk-123") < 0;
+                List<Profile> b = LoadFrom(tmp);
+                bool roundtrip = b.Count == 1 && b[0].Key == p.Key && b[0].Psk == "test-psk-123" &&
+                                 b[0].Server == p.Server && b[0].City == "Frankfurt" &&
+                                 b[0].Ports != null && b[0].Ports.Length == 2 && b[0].ExitIp == "203.0.113.9";
+                File.WriteAllText(tmp, p.Key + "\tDE\tGermany\t203.0.113.9\t\ts1\t" + p.Server + "\t443,8443\tFrankfurt\n", new UTF8Encoding(false));
+                List<Profile> c = LoadFrom(tmp);
+                bool migrated = c.Count == 1 && c[0].Key == p.Key && HasMagic(File.ReadAllBytes(tmp));
+                return encrypted && roundtrip && migrated;
+            }
+            catch { return false; }
+            finally { try { File.Delete(tmp); } catch { } }
         }
     }
 
@@ -863,6 +935,7 @@ namespace Veil
 
         public static string ClientPath { get { return Path.Combine(Dir, "veil-client.exe"); } }
         public static string IniPath { get { return Path.Combine(Dir, "veil.ini"); } }
+        public static string CurrentPsk = "";   // PSK уходит клиенту через env VEIL_PSK, не plaintext в ini
 
         public static void ExtractClient()
         {
@@ -929,10 +1002,10 @@ namespace Veil
                         "ru-exit-sni = " + (RuExitSni.Length > 0 ? RuExitSni : RuExitServer.Split(':')[0]) + "\n" +
                         "ru-exit-ports = 8443,2083,9443\n";
 
+            CurrentPsk = p.Psk;   // передадим через env, в файл не пишем
             File.WriteAllText(IniPath,
                 "server = " + p.Server + "\n" +
                 "sni    = " + p.Sni + "\n" +
-                "psk    = " + p.Psk + "\n" +
                 "socks  = 127.0.0.1:1080\n" +
                 "fp     = " + p.Fp + "\n" +
                 (p.Pin.Length > 0 ? "pin    = " + p.Pin + "\n" : "") +
@@ -954,6 +1027,7 @@ namespace Veil
             ProcessStartInfo psi = new ProcessStartInfo(ClientPath, args);
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
+            psi.EnvironmentVariables["VEIL_PSK"] = CurrentPsk;
             psi.RedirectStandardError = true;
             psi.RedirectStandardOutput = true;
             Process p = new Process();
