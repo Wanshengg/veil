@@ -179,7 +179,7 @@ func main() {
 			rsni = strings.Split(*ruExit, ":")[0]
 		}
 		rc := &cfg{server: strings.TrimSpace(*ruExit), sni: rsni, key: rsum[:], fp: *fp,
-			rules: rules.NewRules(false, "", nil), bad: map[string]time.Time{}}
+			insecure: *insecure, rules: rules.NewRules(false, "", nil), bad: map[string]time.Time{}}
 		rports := *ruExitPorts
 		if strings.TrimSpace(rports) == "" {
 			rports = *portList
@@ -479,42 +479,91 @@ func (c *cfg) dialDirect(target string) (net.Conn, error) {
 	return d.Dial("tcp", target)
 }
 
-// serve dials the destination and splices bytes:
+type routeKind int
+
+const (
+	routeDirect routeKind = iota
+	routeRU
+	routeTunnel
+)
+
+func (k routeKind) String() string {
+	switch k {
+	case routeDirect:
+		return "direct"
+	case routeRU:
+		return "ru-exit"
+	default:
+		return "tunnel"
+	}
+}
+
+// pickRoute — единое решение о маршруте для SOCKS и HTTP-прокси: локальные
+// адреса — напрямую, российские — через RU-выход (если задан), остальное —
+// через основной туннель. HTTP-прокси НЕ использует rules.Direct (тот шлёт
+// RU напрямую с домашним IP) — иначе HTTP и SOCKS текут по-разному.
+func pickRoute(target string, c *cfg) routeKind {
+	if c.rules != nil && c.rules.Private(target) {
+		return routeDirect
+	}
+	if c.ru != nil && c.rules != nil && c.rules.Russian(target) {
+		return routeRU
+	}
+	return routeTunnel
+}
+
+type route struct {
+	up            net.Conn
+	outKey, inKey []byte
+	tunnel        bool
+	kind          routeKind
+	fp            string
+}
+
+// dialRouted открывает upstream по pickRoute; при сбое RU-выхода — общий туннель.
+func dialRouted(target string, c *cfg) (*route, error) {
+	switch pickRoute(target, c) {
+	case routeDirect:
+		up, err := c.dialDirect(target)
+		if err != nil {
+			return nil, err
+		}
+		return &route{up: up, kind: routeDirect}, nil
+	case routeRU:
+		uc, outKey, inKey, fp, err := openTunnel(c.ru, target)
+		if err == nil {
+			return &route{up: uc, outKey: outKey, inKey: inKey, tunnel: true, kind: routeRU, fp: fp}, nil
+		}
+		log.Printf("ru-exit %s: %v — идём общим туннелем", target, err)
+	}
+	uc, outKey, inKey, fp, err := openTunnel(c, target)
+	if err != nil {
+		return nil, err
+	}
+	return &route{up: uc, outKey: outKey, inKey: inKey, tunnel: true, kind: routeTunnel, fp: fp}, nil
+}
+
+func (r *route) relay(client net.Conn) {
+	if r.tunnel {
+		proto.Relay(client, r.up, r.up, r.outKey, r.inKey)
+	} else {
+		relayPlain(client, r.up)
+	}
+}
+
+// serve dials the destination and splices bytes (единый роутинг с HTTP):
 //  1. локальная сеть — напрямую (иначе ломаются принтеры, роутер, localhost);
 //  2. российские адреса — через РУ-сервер (виден его IP, а не домашний);
 //  3. остальное — через основной туннель.
 func serve(client net.Conn, br *bufio.Reader, target string, c *cfg) {
-	if c.rules != nil && c.rules.Private(target) {
-		up, err := c.dialDirect(target)
-		if err != nil {
-			log.Printf("direct %s: %v", target, err)
-			return
-		}
-		defer up.Close()
-		log.Printf("direct -> %s", target)
-		relayPlain(bufConn{Conn: client, r: br}, up)
-		return
-	}
-
-	if c.ru != nil && c.rules != nil && c.rules.Russian(target) {
-		uc, outKey, inKey, fp, err := openTunnel(c.ru, target)
-		if err == nil {
-			defer uc.Close()
-			log.Printf("ru-exit -> %s (fp=%s)", target, fp)
-			proto.Relay(bufConn{Conn: client, r: br}, uc, uc, outKey, inKey)
-			return
-		}
-		log.Printf("ru-exit %s: %v — идём общим туннелем", target, err)
-	}
-
-	uc, outKey, inKey, fp, err := openTunnel(c, target)
+	r, err := dialRouted(target, c)
 	if err != nil {
 		log.Printf("%s: %v", target, err)
 		return
 	}
-	defer uc.Close()
-	log.Printf("tunnel -> %s (fp=%s)", target, fp)
-	proto.Relay(bufConn{Conn: client, r: br}, uc, uc, outKey, inKey)
+	defer r.up.Close()
+	log.Printf("%s -> %s (fp=%s)", r.kind, target, r.fp)
+	r.relay(bufConn{Conn: client, r: br})
 }
 
 // handleAny dispatches by the first byte: 5 = SOCKS5, 4 = SOCKS4/4a.
@@ -652,33 +701,18 @@ func handleHTTP(conn net.Conn, c *cfg) {
 	client := bufConn{Conn: conn, r: br}
 
 	if strings.EqualFold(req.method, "CONNECT") {
-		if c.rules != nil && c.rules.Direct(req.target) {
-			up, derr := c.dialDirect(req.target)
-			if derr != nil {
-				log.Printf("http connect %s: %v", req.target, derr)
-				conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
-				return
-			}
-			defer up.Close()
-			log.Printf("direct -> %s", req.target)
-			if _, werr := conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); werr != nil {
-				return
-			}
-			relayPlain(client, up)
-			return
-		}
-		uc, outKey, inKey, fp, derr := openTunnel(c, req.target)
+		r, derr := dialRouted(req.target, c)
 		if derr != nil {
 			log.Printf("http connect %s: %v", req.target, derr)
 			conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 			return
 		}
-		defer uc.Close()
-		log.Printf("tunnel -> %s (fp=%s)", req.target, fp)
+		defer r.up.Close()
+		log.Printf("%s -> %s (fp=%s)", r.kind, req.target, r.fp)
 		if _, werr := conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); werr != nil {
 			return
 		}
-		proto.Relay(client, uc, uc, outKey, inKey)
+		r.relay(client)
 		return
 	}
 
@@ -709,33 +743,24 @@ func handleHTTP(conn net.Conn, c *cfg) {
 	b.WriteString("Connection: close\r\n\r\n")
 	raw := []byte(b.String())
 
-	if c.rules != nil && c.rules.Direct(target) {
-		up, derr := c.dialDirect(target)
-		if derr != nil {
-			conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
-			return
-		}
-		defer up.Close()
-		log.Printf("direct -> %s", target)
-		if _, werr := up.Write(raw); werr != nil {
-			return
-		}
-		relayPlain(client, up)
-		return
-	}
-
-	uc, outKey, inKey, fp, derr := openTunnel(c, target)
+	r, derr := dialRouted(target, c)
 	if derr != nil {
 		log.Printf("http %s: %v", target, derr)
 		conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 		return
 	}
-	defer uc.Close()
-	log.Printf("tunnel -> %s (fp=%s)", target, fp)
-	if werr := proto.WriteFrame(uc, outKey, raw); werr != nil {
-		return
+	defer r.up.Close()
+	log.Printf("%s -> %s (fp=%s)", r.kind, target, r.fp)
+	if r.tunnel {
+		if werr := proto.WriteFrame(r.up, r.outKey, raw); werr != nil {
+			return
+		}
+	} else {
+		if _, werr := r.up.Write(raw); werr != nil {
+			return
+		}
 	}
-	proto.Relay(client, uc, uc, outKey, inKey)
+	r.relay(client)
 }
 
 type header struct{ name, value string }
