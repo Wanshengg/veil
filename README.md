@@ -64,6 +64,10 @@ certbot certonly --standalone -d veil.example.com
   -fallback 127.0.0.1:8080
 ```
 
+PSK можно передать через переменную окружения `VEIL_PSK` (вместо `-psk`), чтобы
+он не светился в `ps` / `/proc/<pid>/cmdline`; `install.sh` использует именно её
+(systemd `EnvironmentFile=/opt/veil/veil.env`, ключа нет в argv).
+
 Автоустановка: `deploy/install.sh` (systemd, отдельный юзер, CAP_NET_BIND_SERVICE).
 
 ### Ключи и права получателя

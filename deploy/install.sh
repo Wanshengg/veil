@@ -28,6 +28,8 @@ else
   echo "PSK: $(grep -o 'VEIL_PSK=.*' /opt/veil/veil.env | cut -d= -f2-)"
 fi
 
+# PSK берётся из VEIL_PSK (EnvironmentFile=/opt/veil/veil.env), НЕ из argv:
+# иначе ключ виден в `ps` / /proc/<pid>/cmdline любому локальному пользователю.
 cat >/etc/systemd/system/veil.service <<'UNIT'
 [Unit]
 Description=veil tunnel (TLS camouflage)
@@ -41,7 +43,6 @@ EnvironmentFile=/opt/veil/veil.env
 ExecStart=/opt/veil/veil-server -addr :${VEIL_PORT:-8443} \
   -cert /opt/veil/certs/fullchain.pem \
   -key /opt/veil/certs/privkey.pem \
-  -psk ${VEIL_PSK} \
   -psks /opt/veil/keys.txt \
   -fallback 127.0.0.1:8080
 ExecReload=/bin/kill -HUP $MAINPID
@@ -57,6 +58,7 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 ReadOnlyPaths=/opt/veil
 Restart=always
 RestartSec=3

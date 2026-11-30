@@ -30,6 +30,14 @@ func main() {
 	fallback := flag.String("fallback", "127.0.0.1:8080", "where to proxy non-veil traffic (real site)")
 	flag.Parse()
 
+	// PSK может приходить через env (systemd EnvironmentFile), чтобы не светить
+	// его в argv процесса (ps / /proc/<pid>/cmdline виден всем локальным юзерам).
+	if *psk == "" {
+		if env := os.Getenv("VEIL_PSK"); env != "" {
+			*psk = env
+		}
+	}
+
 	if *psk == "" && *psksFile == "" {
 		log.Fatal("veil-server: нужен -psk или -psks")
 	}
