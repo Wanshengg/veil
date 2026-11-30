@@ -78,6 +78,7 @@ namespace Veil
             {
                 Log("fatal: " + e.ExceptionObject);
                 SysProxy.Disable();
+                KillSwitch.Disengage();
             };
             AppDomain.CurrentDomain.AssemblyResolve += Resolve;
             try
@@ -86,6 +87,7 @@ namespace Veil
                 SshCreds.Load();             // данные SSH прошлого раза
                 NoElevate = ArgOf(Environment.GetCommandLineArgs(), "--no-elevate").Length > 0;
                 SysProxy.RestoreIfStale();   // убрать висящий прокси прошлого запуска
+                KillSwitch.RestoreIfStale(); // снять висящий firewall-block прошлого запуска
                 ExtractAll();      // разложить DLL до первого обращения к WebView2
                 InitLoader();      // теперь тип CoreWebView2Environment доступен
                 // диагностика: несколько кликов подряд, через ;
@@ -162,6 +164,17 @@ namespace Veil
                 if (sshShow.Length > 0) { RunSshCredsTest(sshShow, false); return; }
                 string srvTest = ArgOf(Environment.GetCommandLineArgs(), "--srv-test=");
                 if (srvTest.Length > 0) { RunServerTest(srvTest); return; }
+                string ksSelf = ArgOf(Environment.GetCommandLineArgs(), "--ks-selftest=");
+                if (ksSelf.Length > 0) { Log("ks-selftest: " + (KillSwitch.SelfTest() ? "OK" : "FAIL")); return; }
+                string ksCycle = ArgOf(Environment.GetCommandLineArgs(), "--ks-cycle=");
+                if (ksCycle.Length > 0)
+                {
+                    Settings.KillSwitch = true;
+                    Log("ks-cycle: engage (требует admin)"); KillSwitch.Engage();
+                    Thread.Sleep(4000);
+                    Log("ks-cycle: disengage"); KillSwitch.Disengage();
+                    return;
+                }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
@@ -678,6 +691,142 @@ namespace Veil
         }
     }
 
+    /* ── kill switch: блокировка исходящего трафика при обрыве туннеля ──────
+       Windows Firewall: явное block-правило перебивает allow, поэтому «разрешить
+       только veil-client» делается через default-outbound=block + allow-правила
+       для клиента/DNS/DHCP. Политика сохраняется в .bak и восстанавливается при
+       успехе/ручном отключении/выходе. Без admin — молча пропускаем (TUN сам
+       элевейтится). Остаточный риск: жёсткое убийство процесса оставляет block до
+       следующего запуска — RestoreIfStale снимает его при старте. */
+
+    static class KillSwitch
+    {
+        static bool engaged;
+        static string Bak { get { return Path.Combine(Engine.Dir, "killswitch.bak"); } }
+        const string RClient = "veil-ks-client", RDns = "veil-ks-dns", RDhcp = "veil-ks-dhcp";
+
+        static string Run(string exe, string args)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(exe, args)
+                { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+                using (Process p = Process.Start(psi))
+                {
+                    string o = p.StandardOutput.ReadToEnd();
+                    if (!p.WaitForExit(8000)) { try { p.Kill(); } catch { } }
+                    return o;
+                }
+            }
+            catch (Exception ex) { Program.Log("killswitch run: " + ex.Message); return ""; }
+        }
+        static string Netsh(string a) { return Run("netsh", "advfirewall " + a); }
+        static string Ps(string cmd) { return Run("powershell", "-NoProfile -NonInteractive -Command \"" + cmd.Replace("\"", "\\\"") + "\""); }
+
+        static void AddAllows()
+        {
+            Netsh("firewall delete rule name=\"" + RClient + "\"");
+            Netsh("firewall delete rule name=\"" + RDns + "\"");
+            Netsh("firewall delete rule name=\"" + RDhcp + "\"");
+            Netsh("firewall add rule name=\"" + RClient + "\" dir=out action=allow program=\"" + Engine.ClientPath + "\" enable=yes profile=any");
+            Netsh("firewall add rule name=\"" + RDns + "\" dir=out action=allow protocol=udp remoteport=53 enable=yes profile=any");
+            Netsh("firewall add rule name=\"" + RDhcp + "\" dir=out action=allow protocol=udp remoteport=67,68 enable=yes profile=any");
+        }
+        static void DelAllows()
+        {
+            Netsh("firewall delete rule name=\"" + RClient + "\"");
+            Netsh("firewall delete rule name=\"" + RDns + "\"");
+            Netsh("firewall delete rule name=\"" + RDhcp + "\"");
+        }
+
+        // сохранить текущую политику (locale-independent: enum Name/Action из PowerShell)
+        static void SavePolicy()
+        {
+            string o = Ps("Get-NetFirewallProfile | ForEach-Object { $_.Name + '=' + $_.DefaultInboundAction + ',' + $_.DefaultOutboundAction }");
+            var sb = new System.Text.StringBuilder();
+            foreach (string ln in o.Split('\n'))
+            {
+                string t = ln.Trim();
+                if (t.IndexOf('=') > 0 && (t.StartsWith("Domain") || t.StartsWith("Private") || t.StartsWith("Public")))
+                    sb.Append(t).Append('\n');
+            }
+            if (sb.Length > 0) File.WriteAllText(Bak, sb.ToString());
+        }
+        static void RestorePolicy()
+        {
+            if (!File.Exists(Bak)) { Netsh("set allprofiles firewallpolicy blockinbound,allowoutbound"); return; }
+            foreach (string ln in File.ReadAllLines(Bak))
+            {
+                int eq = ln.IndexOf('='); if (eq <= 0) continue;
+                string name = ln.Substring(0, eq).Trim().ToLowerInvariant();
+                string[] act = ln.Substring(eq + 1).Trim().Split(',');
+                if (act.Length < 2) continue;
+                string inh = act[0].Trim().ToLowerInvariant(), outb = act[1].Trim().ToLowerInvariant();
+                if (inh == "notconfigured") inh = "block";   // дефолт Windows: inbound block
+                if (outb == "notconfigured") outb = "allow";  // дефолт Windows: outbound allow
+                Netsh("set " + name + "profile firewallpolicy " + inh + "inbound," + outb + "outbound");
+            }
+            try { File.Delete(Bak); } catch { }
+        }
+
+        public static bool IsEngaged { get { return engaged; } }
+
+        public static void Engage()
+        {
+            if (engaged || !Settings.KillSwitch) return;
+            if (!Shell.IsAdmin()) { Program.Log("killswitch: нет прав администратора — блокировка не включена"); return; }
+            try
+            {
+                if (!File.Exists(Bak)) SavePolicy();
+                AddAllows();                                   // сначала allow, чтобы не было окна без клиента
+                Netsh("set allprofiles firewallpolicy blockinbound,blockoutbound");
+                engaged = true;
+                Program.Log("killswitch: исходящий трафик заблокирован (кроме veil-client/DNS/DHCP)");
+            }
+            catch (Exception ex) { Program.Log("killswitch engage: " + ex.Message); }
+        }
+
+        public static void Disengage()
+        {
+            if (!engaged && !File.Exists(Bak)) return;
+            try
+            {
+                RestorePolicy();                               // сначала политику, потом убрать allow
+                DelAllows();
+                engaged = false;
+                Program.Log("killswitch: блокировка снята, сеть восстановлена");
+            }
+            catch (Exception ex) { Program.Log("killswitch disengage: " + ex.Message); }
+        }
+
+        // приложение упало/убито — block мог остаться. Снимаем при старте, если клиента нет.
+        public static void RestoreIfStale()
+        {
+            try
+            {
+                bool ours = File.Exists(Bak) || Netsh("firewall show rule name=\"" + RClient + "\"").IndexOf(RClient, StringComparison.Ordinal) >= 0;
+                bool clientUp = Process.GetProcessesByName("veil-client").Length > 0;
+                if (ours && !clientUp) { Program.Log("killswitch: найден висящий block, снимаю"); Disengage(); }
+            }
+            catch (Exception ex) { Program.Log("killswitch restore: " + ex.Message); }
+        }
+
+        // безопасная проверка plumbing (add/show/delete allow-правила) БЕЗ смены политики
+        public static bool SelfTest()
+        {
+            const string n = "veil-ks-selftest";
+            Netsh("firewall delete rule name=\"" + n + "\"");
+            Netsh("firewall add rule name=\"" + n + "\" dir=out action=allow program=\"" + Engine.ClientPath + "\" enable=yes profile=any");
+            string shown = Netsh("firewall show rule name=\"" + n + "\"");
+            bool ok = shown.IndexOf(n, StringComparison.Ordinal) >= 0;
+            Netsh("firewall delete rule name=\"" + n + "\"");
+            string after = Netsh("firewall show rule name=\"" + n + "\"");
+            bool removed = after.IndexOf(n, StringComparison.Ordinal) < 0;
+            Program.Log("killswitch selftest: add/show=" + ok + " delete=" + removed);
+            return ok && removed;
+        }
+    }
+
     /* ── движок: запуск veil-client.exe ─────────────────────────────────── */
 
     static class Engine
@@ -783,6 +932,7 @@ namespace Veil
             Thread.Sleep(200);
             string args = "-config \"" + IniPath + "\"";
             if (Settings.Tun) args += " -tun -tun-mtu 1400";
+            if (Settings.KillSwitch) args += " -fail-closed";
             ProcessStartInfo psi = new ProcessStartInfo(ClientPath, args);
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
@@ -942,6 +1092,7 @@ namespace Veil
             if (Profiles.Count == 0) { State = "error"; return; }
             Profile p = Current;
             State = "connecting";
+            KillSwitch.Engage();   // fail-closed на время подключения
             try
             {
                 ApplyRuExit(p);
@@ -975,10 +1126,12 @@ namespace Veil
                     Program.Log("connect: все попытки не прошли");
                     State = "error";
                     Kill();
+                    KillSwitch.Engage();
                     return;
                 }
                 Note = "";
                 SysProxy.Enable();
+                KillSwitch.Disengage();   // туннель поднят — снимаем блокировку
                 State = "connected";
                 UptimeSec = 0;
                 PingSeries.Clear();
@@ -989,6 +1142,7 @@ namespace Veil
                 Program.Log("connect: " + ex);
                 State = "error";
                 Kill();
+                KillSwitch.Engage();
             }
         }
 
@@ -1089,6 +1243,7 @@ namespace Veil
             {
                 State = "error";
                 Kill();
+                KillSwitch.Engage();   // неожиданный обрыв — блокируем утечку
             }
             if (State == "connected")
             {
@@ -1485,7 +1640,7 @@ namespace Veil
                 }
             };
 
-            FormClosing += delegate { core.Kill(); };
+            FormClosing += delegate { core.Kill(); KillSwitch.Disengage(); };
 
             timer.Interval = 1000;
             timer.Tick += delegate { core.Tick(); if (ready) PushSafe(); };
@@ -1544,10 +1699,10 @@ namespace Veil
             if (cmd == "connect")
             {
                 if (TryElevateForTun()) return;
-                if (core.State == "connected") core.Kill();
+                if (core.State == "connected") { core.Kill(); KillSwitch.Disengage(); }
                 else if (core.State != "connecting") ThreadPool.QueueUserWorkItem(delegate { core.OpenTunnel(); BeginInvoke(new MethodInvoker(Push)); });
             }
-            else if (cmd == "disconnect") { core.Kill(); }
+            else if (cmd == "disconnect") { core.Kill(); KillSwitch.Disengage(); }
             else if (cmd == "select")
             {
                 string id = Json(raw, "id");
@@ -2197,7 +2352,7 @@ namespace Veil
             {
                 string k = Json(raw, "key"), v = Json(raw, "value") ?? "";
                 if (k == "split") { Settings.Split = v == "true"; Settings.Save(); }
-                if (k == "killSwitch") { Settings.KillSwitch = v == "true"; Settings.Save(); }
+                if (k == "killSwitch") { Settings.KillSwitch = v == "true"; Settings.Save(); if (!Settings.KillSwitch) KillSwitch.Disengage(); }
                 if (k == "autostart") { Settings.Autostart = v == "true"; Settings.Save(); Settings.ApplyAutostart(); }
                 if (k == "dns") { Settings.Dns = v; Settings.Save(); }
                 if (k == "theme")
