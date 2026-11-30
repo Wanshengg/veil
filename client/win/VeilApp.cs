@@ -175,6 +175,8 @@ namespace Veil
                 }
                 string storeTest = ArgOf(Environment.GetCommandLineArgs(), "--store-test=");
                 if (storeTest.Length > 0) { Log("store-test: " + (Store.RoundTripTest() ? "OK" : "FAIL")); return; }
+                string pcTest = ArgOf(Environment.GetCommandLineArgs(), "--poolcodec-test=");
+                if (pcTest.Length > 0) { Log("poolcodec-test: " + (PoolCodecTest() ? "OK" : "FAIL")); return; }
                 string ksCycle = ArgOf(Environment.GetCommandLineArgs(), "--ks-cycle=");
                 if (ksCycle.Length > 0)
                 {
@@ -208,6 +210,36 @@ namespace Veil
         {
             foreach (string a in args) if (a.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return a.Substring(prefix.Length);
             return "";
+        }
+
+        // Самотест крипто пула: round-trip, неверный PSK, порча блоба, чужой ключ.
+        public static bool PoolCodecTest()
+        {
+            try
+            {
+                string psk = "poolcodec-test-psk-123456";
+                string body = "veil-poolcodec-roundtrip-body-0123456789";
+                byte[] priv = PoolCodec.NewPrivateKey();
+                byte[] pub = PoolCodec.PublicFromPrivate(priv);
+                byte[] k = PoolCodec.DeriveKey(psk);
+                if (k.Length != 32) { Log("poolcodec: key len " + k.Length); return false; }
+                byte[] blob = PoolCodec.Pack(body, priv, psk);
+                if (PoolCodec.Unpack(blob, pub, psk) != body) { Log("poolcodec: roundtrip mismatch"); return false; }
+                bool threw = false;
+                try { PoolCodec.Unpack(blob, pub, "wrong-psk-000000000000"); } catch (Exception) { threw = true; }
+                if (!threw) { Log("poolcodec: wrong psk accepted"); return false; }
+                byte[] bad = (byte[])blob.Clone();
+                bad[bad.Length - 1] ^= 0xFF;
+                threw = false;
+                try { PoolCodec.Unpack(bad, pub, psk); } catch (Exception) { threw = true; }
+                if (!threw) { Log("poolcodec: tamper accepted"); return false; }
+                byte[] pub2 = PoolCodec.PublicFromPrivate(PoolCodec.NewPrivateKey());
+                threw = false;
+                try { PoolCodec.Unpack(blob, pub2, psk); } catch (Exception) { threw = true; }
+                if (!threw) { Log("poolcodec: wrong pub accepted"); return false; }
+                return true;
+            }
+            catch (Exception ex) { Log("poolcodec: " + ex.Message); return false; }
         }
 
         // Выдача персонального ключа подписки без интерфейса.
@@ -584,7 +616,7 @@ namespace Veil
             string tmp = Path.Combine(Path.GetTempPath(), "veil-store-test-" + Guid.NewGuid().ToString("N") + ".txt");
             try
             {
-                string key = ServerSetup.Encode("example.com:443|example.com|chrome|test-psk-123", "");
+                string key = ServerSetup.Encode("example.com:443|example.com|chrome|test-psk-1234567890", "");
                 Profile p = Codec.ToProfile(key);
                 if (p == null) return false;
                 p.Cc = "DE"; p.Country = "Germany"; p.ExitIp = "203.0.113.9";
@@ -592,9 +624,9 @@ namespace Veil
                 List<Profile> a = new List<Profile>(); a.Add(p);
                 SaveTo(tmp, a);
                 byte[] raw = File.ReadAllBytes(tmp);
-                bool encrypted = HasMagic(raw) && Encoding.UTF8.GetString(raw).IndexOf("test-psk-123") < 0;
+                bool encrypted = HasMagic(raw) && Encoding.UTF8.GetString(raw).IndexOf("test-psk-1234567890") < 0;
                 List<Profile> b = LoadFrom(tmp);
-                bool roundtrip = b.Count == 1 && b[0].Key == p.Key && b[0].Psk == "test-psk-123" &&
+                bool roundtrip = b.Count == 1 && b[0].Key == p.Key && b[0].Psk == "test-psk-1234567890" &&
                                  b[0].Server == p.Server && b[0].City == "Frankfurt" &&
                                  b[0].Ports != null && b[0].Ports.Length == 2 && b[0].ExitIp == "203.0.113.9";
                 File.WriteAllText(tmp, p.Key + "\tDE\tGermany\t203.0.113.9\t\ts1\t" + p.Server + "\t443,8443\tFrankfurt\n", new UTF8Encoding(false));

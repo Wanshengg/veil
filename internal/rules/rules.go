@@ -130,8 +130,13 @@ func hostOf(hostport string) string {
 		host = h
 	}
 	host = strings.ToLower(strings.Trim(host, "[]"))
-	if i := strings.IndexByte(host, ':'); i > 0 {
-		host = host[:i]
+	// Срезаем ":port" только у host:port с одним двоеточием; голый IPv6
+	// (fe80::1, fc00::1) не трогаем — иначе Private/Russian теряют локальные
+	// IPv6-адреса, которые есть в r.nets (Direct их видит, был рассинхрон).
+	if net.ParseIP(host) == nil && strings.Count(host, ":") == 1 {
+		if i := strings.IndexByte(host, ':'); i > 0 {
+			host = host[:i]
+		}
 	}
 	return strings.TrimSuffix(host, ".")
 }
