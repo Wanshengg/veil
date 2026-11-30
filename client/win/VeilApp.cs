@@ -166,6 +166,13 @@ namespace Veil
                 if (srvTest.Length > 0) { RunServerTest(srvTest); return; }
                 string ksSelf = ArgOf(Environment.GetCommandLineArgs(), "--ks-selftest=");
                 if (ksSelf.Length > 0) { Log("ks-selftest: " + (KillSwitch.SelfTest() ? "OK" : "FAIL")); return; }
+                string shaTest = ArgOf(Environment.GetCommandLineArgs(), "--sha-test=");
+                if (shaTest.Length > 0)
+                {
+                    string[] pp = shaTest.Split(',');
+                    Log("sha-test: " + ShaCheck(pp.Length > 0 ? pp[0] : "", pp.Length > 1 ? pp[1] : ""));
+                    return;
+                }
                 string ksCycle = ArgOf(Environment.GetCommandLineArgs(), "--ks-cycle=");
                 if (ksCycle.Length > 0)
                 {
@@ -443,6 +450,17 @@ namespace Veil
                 DwmSetWindowAttribute(hwnd, 36, ref textCol, sizeof(int));
             }
             catch { }
+        }
+
+        // fail-closed проверка SHA-256 для самообновления: "ok" только если ожидаемый
+        // sha — корректные 64 hex-символа И совпал с фактически скачанным.
+        public static string ShaCheck(string expected, string got)
+        {
+            if (expected == null || expected.Length != 64) return "no-sha";
+            foreach (char c in expected) if (!Uri.IsHexDigit(c)) return "bad-sha";
+            if (got == null || got.Length != 64) return "bad-got";
+            if (!string.Equals(expected, got, StringComparison.OrdinalIgnoreCase)) return "mismatch";
+            return "ok";
         }
 
         public static void Log(string msg)
@@ -1947,15 +1965,22 @@ namespace Veil
                         using (var fs = File.OpenRead(fresh))
                             got = BitConverter.ToString(h2.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
 
-                        if (sha.Length == 64 && got != sha)
-                            throw new InvalidOperationException("SHA-256 скачанного файла не совпал");
+                        // fail-closed: без корректного SHA-256 из манифеста обновление запрещено
+                        string verdict = Program.ShaCheck(sha, got);
+                        if (verdict != "ok")
+                        {
+                            try { File.Delete(fresh); } catch { }
+                            throw new InvalidOperationException("SHA-256: " + verdict + " — обновление отменено (fail-closed)");
+                        }
 
                         string self = System.Reflection.Assembly.GetExecutingAssembly().Location;
                         string cmdFile = Path.Combine(dir, "apply.cmd");
+                        // TOCTOU: повторно проверяем sha прямо перед заменой (certutil), иначе не копируем
                         File.WriteAllText(cmdFile,
                             "@echo off\r\n" +
                             ":wait\r\n" +
                             "tasklist /fi \"imagename eq veil.exe\" 2>nul | find /i \"veil.exe\" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\n" +
+                            "certutil -hashfile \"" + fresh + "\" SHA256 | findstr /i \"" + sha + "\" >nul || (del \"" + fresh + "\" & del \"%~f0\" & exit /b 1)\r\n" +
                             "copy /y \"" + self + "\" \"" + self + ".bak\" >nul\r\n" +
                             "copy /y \"" + fresh + "\" \"" + self + "\" >nul\r\n" +
                             "start \"\" \"" + self + "\"\r\n" +
