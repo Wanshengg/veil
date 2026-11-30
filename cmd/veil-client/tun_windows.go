@@ -170,6 +170,12 @@ func removeRoutes() {
 	_ = run("route", "delete", "0.0.0.0", "mask", "0.0.0.0", "198.18.0.1")
 }
 
+// tunGuardRollback решает, откатывать ли маршруты в direct при неудаче TUN.
+// При kill switch (failClosed) откат запрещён: маршруты остаются, трафик
+// заблокирован — домашний IP не утекает напрямую. Без kill switch — удобный
+// откат в режим прокси, чтобы машина не осталась без сети.
+func tunGuardRollback(failClosed bool) bool { return !failClosed }
+
 // tunGuard проверяет, что трафик реально идёт через адаптер, и откатывает
 // маршруты, если туннель не поднялся: иначе пользователь остаётся без интернета.
 func tunGuard(c *cfg) {
@@ -185,6 +191,10 @@ func tunGuard(c *cfg) {
 			log.Printf("tun: трафик через адаптер идёт (проверка %d/3)", i+1)
 			return
 		}
+	}
+	if !tunGuardRollback(c.failClosed) {
+		log.Printf("tun: трафик НЕ идёт, kill switch включён — маршруты сохраняю (fail-closed), трафик заблокирован до восстановления туннеля")
+		return
 	}
 	log.Printf("tun: трафик через адаптер НЕ идёт — откатываю маршруты, работаю как прокси")
 	removeRoutes()

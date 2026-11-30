@@ -40,6 +40,7 @@ type cfg struct {
 	fp          string
 	rules       *rules.Rules
 	tunMTU      int
+	failClosed  bool
 	serverIPPin string
 	pin         string
 	directIP    net.IP
@@ -129,6 +130,7 @@ func main() {
 	portHint := flag.String("port-hint", "", "файл, где запоминается рабочий порт сервера")
 	tun := flag.Bool("tun", false, "route ALL system traffic through the tunnel (needs admin, wintun.dll)")
 	tunMTU := flag.Int("tun-mtu", 1400, "MTU of the TUN adapter (lower if the tunnel stalls)")
+	failClosed := flag.Bool("fail-closed", false, "kill switch: on TUN failure keep routes (block traffic) instead of falling back to direct")
 	serverIP := flag.String("server-ip", "", "pin server IP, skip DNS (needed if another VPN hijacks DNS)")
 	pin := flag.String("pin", "", "verify pinned sha256 of the server certificate (self-signed servers)")
 	portList := flag.String("ports", "443,8443,2083,9443", "ports to try on the same host when one is blocked (comma separated)")
@@ -231,6 +233,7 @@ func main() {
 
 	if *tun {
 		c.tunMTU = *tunMTU
+		c.failClosed = *failClosed
 		stopTUN, terr := startTUN(c)
 		if terr != nil {
 			log.Fatalf("veil-client: tun: %v", terr)
