@@ -51,7 +51,7 @@ namespace Veil
                     else if (k == "pk") ki.Pk = v;
                 }
                 if (ki.Fp.Length == 0) ki.Fp = "chrome";
-                if (ki.Psk.Length < 8) return null;
+                if (ki.Psk.Length < 16) return null;   // минимум как у сервера (keys.go: len(psk) < 16)
                 ki.Server = ki.Seed;
                 if (ki.Sni.Length == 0 && ki.Seed.Length > 0) ki.Sni = ki.Seed.Split(':')[0];
                 if (ki.Sub.Length == 0 && ki.Seed.Length == 0) return null;
@@ -59,7 +59,7 @@ namespace Veil
             }
 
             string[] p = s.Split('|');
-            if (p.Length < 4 || p[0].Length == 0 || p[3].Length < 8) return null;
+            if (p.Length < 4 || p[0].Length == 0 || p[3].Length < 16) return null;
             ki.Server = p[0];
             ki.Sni = p[1].Length > 0 ? p[1] : p[0].Split(':')[0];
             ki.Fp = p[2].Length > 0 ? p[2] : "chrome";
