@@ -110,8 +110,8 @@
 
   const mock = (() => {
     const servers = [
-      { id: "es:443", cc: "ES", country: "Испания", city: "185.42.113.7", ping: 84, load: 0, fav: false },
-      { id: "nl:443", cc: "NL", country: "Нидерланды", city: "185.42.113.9", ping: 37, load: 0, fav: false }
+      { id: "es:443", cc: "ES", country: "Испания", city: "203.0.113.7", ping: 84, load: 0, fav: false },
+      { id: "nl:443", cc: "NL", country: "Нидерланды", city: "203.0.113.9", ping: 37, load: 0, fav: false }
     ];
     const snap = {
       state: "disconnected",
