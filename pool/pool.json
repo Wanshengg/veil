@@ -31,18 +31,16 @@
       "up": true
     },
     {
-      "id": "fi",
-      "host": "fi.example.com",
+      "id": "fi-cascade",
+      "host": "ru-relay.example.com",
       "ports": [
-        8443,
-        443,
-        2083,
-        9443
+        10003,
+        10001
       ],
       "sni": "fi.example.com",
       "cc": "FI",
       "country": "Финляндия",
-      "city": "Хельсинки · напрямую",
+      "city": "Хельсинки · через РУ",
       "up": true
     }
   ]
