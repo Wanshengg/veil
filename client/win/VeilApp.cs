@@ -186,11 +186,18 @@ namespace Veil
                     Log("ks-cycle: disengage"); KillSwitch.Disengage();
                     return;
                 }
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-                Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) { Log("ui exception: " + e.Exception); };
-                Application.Run(new Shell(Environment.GetCommandLineArgs()));
+                // Один экземпляр GUI: два окна дерутся за общий veil-client.exe,
+                // порты 1080/8081 и системный прокси — подключение «не работает».
+                bool createdNew;
+                using (var single = new System.Threading.Mutex(true, @"Local\veil-single-instance", out createdNew))
+                {
+                    if (!createdNew) { Log("single-instance: приложение уже запущено — второй экземпляр не стартует"); return; }
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                    Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                    Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) { Log("ui exception: " + e.Exception); };
+                    Application.Run(new Shell(Environment.GetCommandLineArgs()));
+                }
             }
             catch (Exception ex)
             {
