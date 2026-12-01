@@ -1044,6 +1044,7 @@ namespace Veil
             CurrentPsk = p.Psk;   // передадим через env, в файл не пишем
             File.WriteAllText(IniPath,
                 "server = " + p.Server + "\n" +
+                (p.Ports != null && p.Ports.Length > 0 ? "ports  = " + string.Join(",", Array.ConvertAll(p.Ports, x => x.ToString())) + "\n" : "") +
                 "sni    = " + p.Sni + "\n" +
                 "socks  = 127.0.0.1:1080\n" +
                 "fp     = " + p.Fp + "\n" +
