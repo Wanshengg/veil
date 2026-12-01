@@ -1,0 +1,15 @@
+[Unit]
+Description=zapret nfqws desync for veil cascade (RU relay -> foreign exits), anti-TSPU
+After=network.target nginx.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/bash -c '/sbin/iptables -t mangle -C OUTPUT -d @FI_IP@ -p tcp -m multiport --dports 443,8443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || /sbin/iptables -t mangle -A OUTPUT -d @FI_IP@ -p tcp -m multiport --dports 443,8443 -j NFQUEUE --queue-num 200 --queue-bypass'
+ExecStartPre=/bin/bash -c '/sbin/iptables -t mangle -C OUTPUT -d @SE_IP@ -p tcp -m multiport --dports 443,8443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || /sbin/iptables -t mangle -A OUTPUT -d @SE_IP@ -p tcp -m multiport --dports 443,8443 -j NFQUEUE --queue-num 200 --queue-bypass'
+ExecStart=/opt/nfqws --qnum=200 --dpi-desync=fake,multisplit --dpi-desync-split-pos=1,midsld --dpi-desync-fooling=badseq,md5sig
+ExecStopPost=/bin/bash -c '/sbin/iptables -t mangle -D OUTPUT -d @FI_IP@ -p tcp -m multiport --dports 443,8443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null; /sbin/iptables -t mangle -D OUTPUT -d @SE_IP@ -p tcp -m multiport --dports 443,8443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null; true'
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
