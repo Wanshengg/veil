@@ -23,7 +23,7 @@ namespace Veil
 {
     static class Program
     {
-        public const string AppVersion = "0.7.0";   // сверяется с манифестом обновлений
+        public const string AppVersion = "0.8.0";   // сверяется с манифестом обновлений
         static string manifestCache = null;
 
         // Адрес манифеста обновлений выводится из адреса подписки: в публичном
