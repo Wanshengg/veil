@@ -177,6 +177,8 @@ namespace Veil
                 if (storeTest.Length > 0) { Log("store-test: " + (Store.RoundTripTest() ? "OK" : "FAIL")); return; }
                 string pcTest = ArgOf(Environment.GetCommandLineArgs(), "--poolcodec-test=");
                 if (pcTest.Length > 0) { Log("poolcodec-test: " + (PoolCodecTest() ? "OK" : "FAIL")); return; }
+                string zrTest = ArgOf(Environment.GetCommandLineArgs(), "--zaprel-test=");
+                if (zrTest.Length > 0) { Log("zaprel-test: " + (Zapret.RelaySelfTest() ? "OK" : "FAIL")); return; }
                 string ksCycle = ArgOf(Environment.GetCommandLineArgs(), "--ks-cycle=");
                 if (ksCycle.Length > 0)
                 {
@@ -1223,6 +1225,21 @@ namespace Veil
         {
             if (Profiles.Count == 0) { State = "error"; return; }
             Profile p = Current;
+            // Первое плечо клиент→РУ на портах каскадного релея режется ТСПУ
+            // волнами: desync-им их. Перезапускаем свой zapret под новые порты
+            // ДО killswitch (иначе пробы стратегии не пройдут). Чужой zapret
+            // (Zapret Client) не трогаем — veil с ним не уживается, см. лог.
+            Zapret.RelayPorts = p.Ports != null ? string.Join(",", p.Ports) : "";
+            if (Zapret.IsRunning && !Zapret.ForeignRunning)
+            {
+                try
+                {
+                    string cur = Zapret.RunningStrategy;
+                    Zapret.Stop();
+                    if (cur.Length > 0) Zapret.Start(cur); else Zapret.StartBest();
+                }
+                catch (Exception ex) { Program.Log("zapret: перезапуск под порты релея — " + ex.Message); }
+            }
             State = "connecting";
             KillSwitch.Engage();   // fail-closed на время подключения
             try

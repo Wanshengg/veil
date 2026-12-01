@@ -349,6 +349,75 @@ namespace Veil
             return Tokenize(expanded);
         }
 
+        // Порты каскадного релея активного профиля (через запятую). Стандартный
+        // wf-tcp (80,443,…) их не содержит, а ТСПУ режет первое плечо клиент→РУ
+        // именно на них волнами. VeilApp выставляет их при подключении.
+        public static string RelayPorts = "";
+
+        // Добавляем порты релея в перехват wf-tcp и отдельную blanket-группу
+        // desync БЕЗ hostlist/ipset: серверы veil не значатся в списках zapret,
+        // поэтому доменный фильтр пропустил бы их. Параметры desync повторяют
+        // проверенную группу general.bat (multisplit, seqovl=568, pos=1, 4pda).
+        public static string[] InjectRelayPorts(string[] args, string ports)
+        {
+            ports = (ports ?? "").Trim();
+            if (ports.Length == 0) return args;
+            var seen = new HashSet<string>();
+            var clean = new List<string>();
+            foreach (string p0 in ports.Split(','))
+            {
+                string t = p0.Trim();
+                int n;
+                if (t.Length == 0 || !int.TryParse(t, out n) || n < 1 || n > 65535) continue;
+                if (seen.Add(t)) clean.Add(t);
+            }
+            if (clean.Count == 0) return args;
+            string joined = string.Join(",", clean.ToArray());
+            var list = new List<string>(args);
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i].StartsWith("--wf-tcp="))
+                {
+                    var have = new HashSet<string>(list[i].Substring("--wf-tcp=".Length).Split(','));
+                    foreach (string t in clean) if (!have.Contains(t)) list[i] += "," + t;
+                    break;
+                }
+            }
+            string pattern = Path.Combine(Root, "bin", "tls_clienthello_4pda_to.bin");
+            list.Add("--new");
+            list.Add("--filter-tcp=" + joined);
+            list.Add("--dpi-desync=multisplit");
+            list.Add("--dpi-desync-split-seqovl=568");
+            list.Add("--dpi-desync-split-pos=1");
+            list.Add("--dpi-desync-split-seqovl-pattern=" + pattern);
+            return list.ToArray();
+        }
+
+        // Юнит-тест инъекции (--zaprel-test=1): порты релея попадают в wf-tcp и
+        // в отдельную blanket-группу без hostlist; мусор/дубли отсеиваются.
+        public static bool RelaySelfTest()
+        {
+            try
+            {
+                string[] baseArgs = { "--wf-tcp=80,443,8443", "--filter-tcp=443", "--dpi-desync=multisplit", "--new" };
+                string[] a = InjectRelayPorts(baseArgs, "10003,10001");
+                string wf = Array.Find(a, x => x.StartsWith("--wf-tcp="));
+                if (wf == null || !wf.Contains("10003") || !wf.Contains("10001")) return false;
+                if (Array.Find(a, x => x == "--filter-tcp=10003,10001") == null) return false;
+                if (Array.Find(a, x => x == "--dpi-desync-split-seqovl=568") == null) return false;
+                if (Array.Find(a, x => x.StartsWith("--dpi-desync-split-seqovl-pattern=")) == null) return false;
+                string[] b = InjectRelayPorts(baseArgs, "10003,10003,abc,0,70000, 10001 ");
+                if (Array.Find(b, x => x == "--filter-tcp=10003,10001") == null) return false;
+                string[] c = InjectRelayPorts(baseArgs, "8443");
+                string wfc = Array.Find(c, x => x.StartsWith("--wf-tcp="));
+                if (wfc == null || wfc.Split(',').Length != 3) return false;   // 8443 уже есть — не дублируется
+                string[] d = InjectRelayPorts(baseArgs, "");
+                if (d.Length != baseArgs.Length) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+
         // ── запуск / остановка ──────────────────────────────────────────────
 
         static Process proc;
@@ -414,6 +483,7 @@ namespace Veil
 
             string exe;
             string[] args = ParseStrategy(strategyId, out exe);
+            args = InjectRelayPorts(args, RelayPorts);
             var start = new ProcessStartInfo(exe, string.Join(" ", args.Select(Quote)))
             {
                 WorkingDirectory = Path.Combine(Root, "bin"),
