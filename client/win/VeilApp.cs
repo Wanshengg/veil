@@ -179,6 +179,8 @@ namespace Veil
                 if (pcTest.Length > 0) { Log("poolcodec-test: " + (PoolCodecTest() ? "OK" : "FAIL")); return; }
                 string zrTest = ArgOf(Environment.GetCommandLineArgs(), "--zaprel-test=");
                 if (zrTest.Length > 0) { Log("zaprel-test: " + (Zapret.RelaySelfTest() ? "OK" : "FAIL")); return; }
+                string issTest = ArgOf(Environment.GetCommandLineArgs(), "--issue-test=");
+                if (issTest.Length > 0) { Log("issue-test: " + (PoolIssue.IssueSelfTest() ? "OK" : "FAIL")); return; }
                 string ksCycle = ArgOf(Environment.GetCommandLineArgs(), "--ks-cycle=");
                 if (ksCycle.Length > 0)
                 {

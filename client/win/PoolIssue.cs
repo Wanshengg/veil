@@ -381,6 +381,71 @@ namespace Veil
             public string Log = "";
         }
 
+        /// <summary>
+        /// Пройти по всем серверам кроме раздатчика, выполняя worker (SSH AddKey).
+        /// Одна недоступная нода не валит выдачу: ошибка копится в лог, остальные
+        /// продолжают. Бросает, только если ни один сервер не принял ключ.
+        /// </summary>
+        internal static int ForEachExit(List<PoolHost> servers, string publisherHost, Action<PoolHost> worker, StringBuilder log)
+        {
+            int ok = 0;
+            var failed = new List<string>();
+            foreach (PoolHost h in servers)
+            {
+                string label = h.Label.Length > 0 ? h.Label : h.Host;
+                if (publisherHost != null && string.Equals(h.Host, publisherHost, StringComparison.OrdinalIgnoreCase))
+                {
+                    log.AppendLine("пропущен раздатчик: " + label);
+                    continue;
+                }
+                try
+                {
+                    worker(h);
+                    log.AppendLine("ключ добавлен: " + label);
+                    ok++;
+                }
+                catch (Exception ex)
+                {
+                    failed.Add(label);
+                    log.AppendLine("ОШИБКА " + label + ": " + ex.Message);
+                }
+            }
+            if (ok == 0) throw new Exception("ни один сервер не принял ключ (" + string.Join(", ", failed) + ")");
+            return ok;
+        }
+
+        /// <summary>Самотест устойчивости выдачи (без SSH): сбой одной ноды не обрывает остальные.</summary>
+        public static bool IssueSelfTest()
+        {
+            try
+            {
+                var servers = new List<PoolHost> {
+                    new PoolHost { Label = "A", Host = "a", IsPublisher = false },
+                    new PoolHost { Label = "B", Host = "b", IsPublisher = false },
+                    new PoolHost { Label = "PUB", Host = "pub", IsPublisher = true },
+                };
+                // 1) B падает, A работает -> ok=1, продолжает, раздатчик пропущен
+                var log = new StringBuilder();
+                int ok = ForEachExit(servers, "pub", s => { if (s.Host == "b") throw new Exception("timeout"); }, log);
+                if (ok != 1) return false;
+                if (!log.ToString().Contains("ключ добавлен: A")) return false;
+                if (!log.ToString().Contains("ОШИБКА B")) return false;
+                if (log.ToString().Contains("ключ добавлен: PUB")) return false;
+                // 2) все падают -> бросает
+                bool threw = false;
+                try { ForEachExit(servers, "pub", s => { throw new Exception("down"); }, new StringBuilder()); }
+                catch { threw = true; }
+                if (!threw) return false;
+                // 3) только раздатчик, ни одного выхода -> бросает
+                var onlyPub = new List<PoolHost> { new PoolHost { Label = "PUB", Host = "pub", IsPublisher = true } };
+                threw = false;
+                try { ForEachExit(onlyPub, "pub", s => { }, new StringBuilder()); } catch { threw = true; }
+                if (!threw) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+
         // servers     — на кого добавить PSK (все серверы пула)
         // publisher   — хост, на котором лежит каталог блобов
         // poolUrlBase — https://хост/static/data
@@ -399,20 +464,14 @@ namespace Veil
                 string safeName = MakeSafe(name);
                 sb.AppendLine("PSK для «" + name + "» создан, длина " + psk.Length);
 
-                // 1. ключ на всех серверах
-                foreach (PoolHost h in servers)
+                // 1. ключ на всех серверах (одна недоступная нода не валит выдачу)
+                ForEachExit(servers, publisher != null ? publisher.Host : null, h =>
                 {
-                    if (publisher != null && string.Equals(h.Host, publisher.Host, StringComparison.OrdinalIgnoreCase))
-                    {
-                        sb.AppendLine("пропущен раздатчик: " + (h.Label.Length > 0 ? h.Label : h.Host));
-                        continue;
-                    }
                     using (SshClient c = ServerSetup.Connect(h.ToTarget(socks), 20))
                     {
                         ServerSetup.AddKey(c, safeName, psk);
-                        sb.AppendLine("ключ добавлен: " + (h.Label.Length > 0 ? h.Label : h.Host));
                     }
-                }
+                }, sb);
 
                 // 2. личный блоб, зашифрованный его PSK
                 byte[] blob = PoolCodec.Pack(poolJson, LoadSignKey(), psk);
