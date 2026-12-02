@@ -1723,6 +1723,17 @@ namespace Veil
                     {
                         if (!Zapret.IsRunning)
                         {
+                            // winws мог осиротеть (proc потерян, pid=0), но desync ещё
+                            // работает. Если проба проходит и winws одиночный — присваиваем
+                            // его, а не плодим ошибки «ни одна стратегия» каждую минуту.
+                            if (Zapret.QuickOk() && Zapret.AdoptRunning())
+                            {
+                                zapFails = 0;
+                                zapStatus = "Запрет включён · " + Zapret.RunningStrategy;
+                                Program.Log("zapret watchdog: присвоен работающий winws");
+                                PushSafe();
+                                return;
+                            }
                             zapStatus = "Запрет отвалился — поднимаю заново…"; PushSafe();
                             string id = Zapret.StartBest();
                             zapStatus = "Запрет включён · " + id;

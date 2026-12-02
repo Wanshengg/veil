@@ -479,6 +479,8 @@ namespace Veil
 
         static Process proc;
         static string runningStrategy = "";
+        // Seam для тестов: перечисление winws-процессов. По умолчанию — реальный скан.
+        public static Func<Process[]> WinwsProcs = delegate { return Process.GetProcessesByName("winws"); };
 
         public static bool IsRunning { get { return proc != null && !proc.HasExited; } }
         public static string RunningStrategy { get { return IsRunning ? runningStrategy : ""; } }
@@ -512,7 +514,7 @@ namespace Veil
                 try
                 {
                     int own = OwnPid;
-                    foreach (Process p in Process.GetProcessesByName("winws"))
+                    foreach (Process p in WinwsProcs())
                     {
                         if (proc != null && p.Id == proc.Id) continue;
                         if (own > 0 && p.Id == own) continue;
@@ -522,6 +524,27 @@ namespace Veil
                 catch { }
                 return false;
             }
+        }
+
+        // Присвоить одиночный живой winws, потерянный трекингом (proc=null, pid=0).
+        // Вызывается watchdog'ом ТОЛЬКО если desync-проба (QuickOk) проходит — иначе
+        // незачем присваивать неработающий процесс. Чужой/множественный winws не трогаем.
+        public static bool AdoptRunning()
+        {
+            if (proc != null && !proc.HasExited) return false;   // уже трекается
+            try
+            {
+                Process[] ws = WinwsProcs();
+                if (ws.Length != 1) return false;              // только одиночный winws
+                Process p = ws[0];
+                if (p.HasExited) return false;
+                proc = p;
+                runningStrategy = StateGet("strategy") ?? "";
+                StateSet("pid", p.Id.ToString());
+                Program.Log("zapret: присвоен работающий winws (pid " + p.Id + ")");
+                return true;
+            }
+            catch { return false; }
         }
 
         public static void Start(string strategyId)
@@ -611,12 +634,24 @@ namespace Veil
 
         public static void Stop()
         {
+            int own = OwnPid;   // до обнуления: иначе потеряем владение живым winws
             StateSet("pid", "0");
             Process p = proc;
             proc = null; runningStrategy = "";
-            if (p == null) return;
-            try { if (!p.HasExited) { p.Kill(); p.WaitForExit(2500); } } catch { }
-            try { p.Dispose(); } catch { }
+            try
+            {
+                if (p != null && !p.HasExited) { p.Kill(); p.WaitForExit(2500); }
+                else if (own > 0)
+                {
+                    // proc потерян (winws запущен elevate-хелпером / прошлой сессией),
+                    // но процесс жив по state.pid — убиваем его, иначе останется сирота
+                    // с pid=0, которого ForeignRunning примет за чужой.
+                    Process op = Process.GetProcessById(own);
+                    if (!op.HasExited) { op.Kill(); op.WaitForExit(2500); }
+                }
+            }
+            catch { }
+            try { if (p != null) p.Dispose(); } catch { }
         }
 
         // ── проверка стратегий ──────────────────────────────────────────────
