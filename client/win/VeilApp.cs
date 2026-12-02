@@ -179,6 +179,8 @@ namespace Veil
                 if (pcTest.Length > 0) { Log("poolcodec-test: " + (PoolCodecTest() ? "OK" : "FAIL")); return; }
                 string zrTest = ArgOf(Environment.GetCommandLineArgs(), "--zaprel-test=");
                 if (zrTest.Length > 0) { Log("zaprel-test: " + (Zapret.RelaySelfTest() ? "OK" : "FAIL")); return; }
+                string roTest = ArgOf(Environment.GetCommandLineArgs(), "--relayonly-test=");
+                if (roTest.Length > 0) { Log("relayonly-test: " + (Zapret.RelayOnlySelfTest() ? "OK" : "FAIL")); return; }
                 string issTest = ArgOf(Environment.GetCommandLineArgs(), "--issue-test=");
                 if (issTest.Length > 0) { Log("issue-test: " + (PoolIssue.IssueSelfTest() ? "OK" : "FAIL")); return; }
                 string ksCycle = ArgOf(Environment.GetCommandLineArgs(), "--ks-cycle=");
@@ -1192,7 +1194,7 @@ namespace Veil
 
     class Core
     {
-        public bool ZapPausedByTun = false;   // запрет снят, потому что поднят TUN
+        public bool ZapPausedByTun = false;   // zapret переведён в relay-only ради TUN (вернуть полный при отключении)
 
         public string Note = "";   // что показать вместо «рукопожатие»""".replace('"""','')
         public readonly List<Profile> Profiles = Store.Load();
@@ -1247,12 +1249,22 @@ namespace Veil
             try
             {
                 ApplyRuExit(p);
-                // TUN и winws встают друг другу на пути: при TUN запрет снимаем
-                if (Settings.Tun && Zapret.IsRunning)
+                // TUN: полный zapret перехватывает 443 и ломает tun2socks (трафик
+                // wintun-адаптера). Вместо него — урезанный winws ТОЛЬКО на порты
+                // релея: десинхронизирует первое плечо клиент→РУ на физическом
+                // интерфейсе, не трогая трафик TUN. Проверено вживую: 10 МБ/с, exit SE.
+                if (Settings.Tun)
                 {
-                    Zapret.Stop();
-                    ZapPausedByTun = true;
-                    Program.Log("zapret: остановлен — туннель поднимается в TUN-режиме");
+                    try
+                    {
+                        Zapret.StartRelayOnly(Zapret.RelayPorts);
+                        ZapPausedByTun = true;
+                        Program.Log("zapret: TUN — winws только на порты релея (" + Zapret.RelayPorts + ")");
+                    }
+                    catch (Exception zx)
+                    {
+                        Program.Log("zapret: relay-only для TUN не запущен — " + zx.Message);
+                    }
                 }
                 Engine.WriteIni(p);
                 // Волны блокировок: одна неудачная попытка не значит «нет связи».
@@ -1358,7 +1370,7 @@ namespace Veil
             SysProxy.Disable();
             if (State == "connected" || State == "connecting") State = "disconnected";
 
-            // запрет снимали из-за TUN — возвращаем его, туннеля больше нет
+            // zapret был в relay-only ради TUN — возвращаем полную стратегию, туннеля больше нет
             if (ZapPausedByTun)
             {
                 ZapPausedByTun = false;

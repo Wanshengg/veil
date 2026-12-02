@@ -418,6 +418,63 @@ namespace Veil
             catch { return false; }
         }
 
+        // TUN-режим: полный zapret перехватывает 443 и ломает tun2socks (трафик
+        // wintun-адаптера терминируется у него, desync до него рвёт TCP-стек).
+        // RelayOnlyArgs строит урезанный winws ТОЛЬКО на порты релея — он трогает
+        // лишь первое плечо клиент→РУ на физическом интерфейсе, не трафик TUN.
+        // Пусто/мусор → null (desync не нужен). Проверено вживую: 10 МБ/с, exit SE.
+        public static string[] RelayOnlyArgs(string ports)
+        {
+            ports = (ports ?? "").Trim();
+            if (ports.Length == 0) return null;
+            var seen = new HashSet<string>();
+            var clean = new List<string>();
+            foreach (string p0 in ports.Split(','))
+            {
+                string t = p0.Trim();
+                int n;
+                if (t.Length == 0 || !int.TryParse(t, out n) || n < 1 || n > 65535) continue;
+                if (seen.Add(t)) clean.Add(t);
+            }
+            if (clean.Count == 0) return null;
+            string joined = string.Join(",", clean.ToArray());
+            string pattern = Path.Combine(Root, "bin", "tls_clienthello_4pda_to.bin");
+            return new string[]
+            {
+                "--wf-tcp=" + joined,
+                "--filter-tcp=" + joined,
+                "--dpi-desync=multisplit",
+                "--dpi-desync-split-seqovl=568",
+                "--dpi-desync-split-pos=1",
+                "--dpi-desync-split-seqovl-pattern=" + pattern
+            };
+        }
+
+        // Юнит-тест (--relayonly-test=1): только порты релея в wf-tcp/filter-tcp,
+        // без 443/80, без hostlist/ipset/udp; multisplit-параметры на месте.
+        public static bool RelayOnlySelfTest()
+        {
+            try
+            {
+                string[] a = RelayOnlyArgs("10000");
+                if (a == null) return false;
+                if (Array.Find(a, x => x == "--wf-tcp=10000") == null) return false;
+                if (Array.Find(a, x => x == "--filter-tcp=10000") == null) return false;
+                if (Array.Find(a, x => x == "--dpi-desync=multisplit") == null) return false;
+                if (Array.Find(a, x => x == "--dpi-desync-split-seqovl=568") == null) return false;
+                if (Array.Find(a, x => x == "--dpi-desync-split-pos=1") == null) return false;
+                if (Array.Find(a, x => x.StartsWith("--dpi-desync-split-seqovl-pattern=")) == null) return false;
+                if (Array.Find(a, x => x.StartsWith("--hostlist") || x.StartsWith("--ipset") || x.StartsWith("--filter-udp")) != null) return false;
+                string[] b = RelayOnlyArgs("10003,10001,10003,abc,0");
+                if (Array.Find(b, x => x == "--wf-tcp=10003,10001") == null) return false;
+                if (Array.Find(b, x => x == "--filter-tcp=10003,10001") == null) return false;
+                if (RelayOnlyArgs("") != null) return false;
+                if (RelayOnlyArgs("abc,0,70000") != null) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+
         // ── запуск / остановка ──────────────────────────────────────────────
 
         static Process proc;
@@ -506,6 +563,43 @@ namespace Veil
             {
                 proc = null; runningStrategy = "";
                 throw new InvalidOperationException("winws.exe завершился с кодом " + p2.ExitCode +
+                    ". Запусти приложение от администратора и закрой другие копии zapret.");
+            }
+        }
+
+        // TUN-режим: запускаем winws ТОЛЬКО на порты релея (без 443/hostlist),
+        // чтобы десинхронизировать первое плечо и не ломать tun2socks. Тот же
+        // трекинг proc/pid, что у Start — Stop/IsRunning/возврат работают как обычно.
+        public static void StartRelayOnly(string ports)
+        {
+            string[] args = RelayOnlyArgs(ports);
+            if (args == null) { Program.Log("zapret: TUN без портов релея — desync не нужен"); return; }
+            if (ForeignRunning)
+                throw new InvalidOperationException("запрет уже запущен другой программой (закрой Zapret Client) — две копии winws не уживаются");
+            Stop();
+            string exe = Path.Combine(Root, "bin", "winws.exe");
+            var start = new ProcessStartInfo(exe, string.Join(" ", args.Select(Quote)))
+            {
+                WorkingDirectory = Path.Combine(Root, "bin"),
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true,
+                RedirectStandardOutput = true
+            };
+            Program.Log("winws (TUN relay-only) cmd: " + exe + " " + start.Arguments);
+            Process p2 = new Process { StartInfo = start, EnableRaisingEvents = true };
+            p2.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null) Program.Log("winws: " + e.Data); };
+            p2.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null) Program.Log("winws: " + e.Data); };
+            p2.Start();
+            try { p2.BeginErrorReadLine(); p2.BeginOutputReadLine(); } catch { }
+            proc = p2;
+            runningStrategy = "relay-only(TUN)";
+            try { StateSet("pid", p2.Id.ToString()); } catch { }
+            Thread.Sleep(1100);
+            if (p2.HasExited)
+            {
+                proc = null; runningStrategy = "";
+                throw new InvalidOperationException("winws.exe (relay-only) завершился с кодом " + p2.ExitCode +
                     ". Запусти приложение от администратора и закрой другие копии zapret.");
             }
         }
