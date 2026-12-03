@@ -145,8 +145,7 @@
       srvConnect() { snap.srvStatus = "Макет: SSH недоступен"; emit(); },
       srvInstall() {}, srvKeys() {}, srvIssue() {}, srvRevoke() {}, srvForget() {}, refreshSubs() {}, profileDel() {},
       poolAdd() {}, poolDel() {}, poolIssue() {}, clipWrite() {}, poolKeys() {}, poolRevoke() {}, poolIssueOne() {},
-      cascadeBuild() {}, zapInstall() {}, zapToggle() {}, zapCheck() {}, zapSelect() {}, zapAutoconnect() {},
-      zapAutoStrategy() {}, openUrl() {}, appUpdate() {}
+      cascadeBuild() {}, openUrl() {}, appUpdate() {}
     };
   })();
 
@@ -348,7 +347,6 @@
         <div class="row clickable" data-action="newserver"><span class="t">Создать новый сервер</span><span class="v">›</span></div>
         <div class="row clickable" data-action="cities"><span class="t">Серверы</span><span class="v">${snap.srvPoolCount || 0} подписка · ${snap.srvOwnCount || 0} ключи ›</span></div>
         <div class="row clickable" data-action="sub-refresh"><span class="t">Обновить подписку</span><span class="v">↻</span></div>
-        <div class="row clickable" data-action="zapret"><span class="t">Запрет (DPI)</span><span class="v">${snap.zap && snap.zap.running ? "включён" : (snap.zap && snap.zap.installed ? "выключен" : "не установлен")} ›</span></div>
       </div>
 
       <div class="group">
@@ -481,84 +479,6 @@
           ? "Сервер уже установлен — ключ для него уже есть в списке серверов."
           : "Если сервер ещё не стоит, приложение само загрузит и настроит его и выдаст ключ."}</p>
         <p class="msg ${/ошиб|не принял|не удалось/i.test(snap.srvStatus || "") ? "err" : ""}">${esc(snap.srvStatus || "")}</p>
-      </div>
-    </section>`;
-  };
-
-  /* ── запрет (DPI-bypass) ──────────────────────────────────────────────── */
-
-  const ordered = (list) => {
-    const rank = (s) => (s.ok === true ? 0 : (s.ok === undefined ? 1 : 2));
-    return [...list].sort((a, b) => {
-      const ra = rank(a), rb = rank(b);
-      if (ra !== rb) return ra - rb;
-      if (ra === 0) {
-        const sa = (a.ytMs || 0) + (a.dcMs || 0), sb = (b.ytMs || 0) + (b.dcMs || 0);
-        if (sa !== sb) return sa - sb;
-      }
-      return String(a.name).localeCompare(String(b.name), "ru", { numeric: true });
-    });
-  };
-
-  const viewZapret = (snap) => {
-    const z = snap.zap || { strategies: [] };
-    const zapDisabled = !!z.blockedByTun || !!z.busy;
-    const sel = z.strategy || "";
-    return `
-    <section class="screen compact">
-      <button class="back" data-action="settings">‹ Назад</button>
-
-      <div class="group">
-        <div class="caps">Запрет · DPI</div>
-        <div class="row"><span class="t">Включён</span>${switchBtn(!!z.running, "zap-toggle", "Запрет")}</div>
-        ${z.blockedByTun
-          ? `<p class="msg err">Туннель поднят в TUN-режиме — запрет выключен, чтобы они не мешали друг другу.
-               Отключи туннель или выключи TUN, и запрет включится сам.</p>`
-          : (z.pausedByTun ? `<p class="msg">Запрет снят на время TUN. После отключения туннеля вернётся сам.</p>` : "")}
-        <p class="msg">Обходит DPI на уровне пакетов: YouTube и Discord работают без туннеля.
-          Нужны права администратора; при выходе из приложения запрет останавливается.</p>
-        <div class="row"><span class="t">Версия</span><span class="v">${esc(z.version || "не установлена")}${
-          z.version && z.latest
-            ? (z.updateAvailable ? " · есть " + esc(z.latest) : " · последняя")
-            : ""}</span></div>
-        <div class="row"><span class="t">Подбирать стратегию сам</span>${switchBtn(!!z.autoStrategy, "zap-autostrategy", "Авто-подбор")}</div>
-        <p class="msg">Включает лучшую из проверенных. Дальше раз в минуту проверяет, что YouTube открывается:
-          если стратегия перестала работать — сам переключится на другую.</p>
-        <div class="row"><span class="t">Автозапуск при старте</span>${switchBtn(!!z.autoconnect, "zap-autoconnect", "Автозапуск запрета")}</div>
-        <div class="actions">
-          <button class="btn filled" data-action="zap-install" ${z.busy ? "disabled" : ""}>${
-            !z.installed ? "Установить" : (z.updateAvailable ? "Обновить до " + esc(z.latest) : "Проверить обновление")}</button>
-        </div>
-        ${z.installed ? `<div class="actions">
-          <button class="btn outline" data-action="zap-reinstall" ${z.busy ? "disabled" : ""}>Переустановить набор</button>
-        </div>` : ""}
-        ${z.status ? `<p class="msg">${esc(z.status)}</p>` : ""}
-      </div>
-
-      <div class="group">
-        <div class="caps">Стратегии${z.strategies.length ? " · " + z.strategies.length : ""}</div>
-        ${z.strategies.length
-          ? ordered(z.strategies).map((s) => `
-            <div class="zap-row clickable" data-action="zap-select" data-id="${esc(s.id)}">
-              <div class="zap-top">
-                <span class="zap-name">${esc(s.name)}${s.best ? ` <span class="zap-badge">Лучшая</span>` : ""}</span>
-                <span class="zap-state">${s.id === sel ? "выбрана" : (s.ok === true ? "работает" : (s.ok === false ? "не работает" : ""))}</span>
-              </div>
-              <div class="zap-id">${esc(s.id)}</div>
-              ${s.ok === undefined
-                ? `<div class="zap-metrics"><span class="m">не проверялась</span></div>`
-                : `<div class="zap-metrics">
-                     <span class="m"><i>YT</i> ${s.ytCode || "—"} · ${s.ytMs || "—"} мс · ${s.ytPass}/${s.ytTotal}</span>
-                     <span class="m"><i>DC</i> ${s.dcCode || "—"} · ${s.dcMs || "—"} мс · ${s.dcPass}/${s.dcTotal}</span>
-                     <span class="m">ICMP ${esc(s.icmp)}</span>
-                     <span class="m">проверок ${s.checksOk}/${s.checksTotal}</span>
-                   </div>`}
-            </div>`).join("")
-          : `<p class="msg">${z.installed ? "В наборе нет стратегий" : "Сначала установи набор"}</p>`}
-        <div class="actions">
-          <button class="btn outline" data-action="zap-check" ${z.busy || !z.installed ? "disabled" : ""}>Проверить все стратегии</button>
-        </div>
-        <p class="msg">Проверка по очереди запускает каждую стратегию и смотрит YouTube и Discord. Лучшая включается сама.</p>
       </div>
     </section>`;
   };
@@ -699,7 +619,6 @@
     else if (S.screen === "keys") html = viewKeys(snap);
     else if (S.screen === "server") html = viewServer(snap);
     else if (S.screen === "myservers") html = viewMyServers(snap);
-    else if (S.screen === "zapret") html = viewZapret(snap);
     else html = viewMain(snap, servers);
 
     const overlay = $("#overlay");
@@ -721,8 +640,7 @@
       snap.poolKeyMsg || "", snap.poolKey || "", S.newRu ? 1 : 0, S.newPub ? 1 : 0,
       (snap.poolNames || []).join(","), snap.poolNamesBusy ? 1 : 0, S.revokeName || "",
       snap.signKey || "", snap.signKeyMatches ? 1 : 0,
-      S.newMode || "", snap.cascadeBusy ? 1 : 0, snap.cascadeStep || "", snap.cascadeResult || "",
-      JSON.stringify(snap.zap || {})
+      S.newMode || "", snap.cascadeBusy ? 1 : 0, snap.cascadeStep || "", snap.cascadeResult || ""
     ].join("|");
 
     if (key !== S.lastKey) {
@@ -843,15 +761,7 @@
     if (a === "srv-revoke") return adapter.srvRevoke(el.dataset.name || "");
     if (a === "srv-forget") return adapter.srvForget();
     if (a === "pool-publisher") { S.poolPublisher = !S.poolPublisher; S.lastKey = ""; return render(); }
-    if (a === "zapret") { S.screen = "zapret"; return render(); }
     if (a === "app-update") return adapter.appUpdate();
-    if (a === "zap-install") return adapter.zapInstall(false);
-    if (a === "zap-reinstall") return adapter.zapInstall(true);
-    if (a === "zap-toggle") return adapter.zapToggle("");
-    if (a === "zap-check") return adapter.zapCheck();
-    if (a === "zap-autoconnect") return adapter.zapAutoconnect();
-    if (a === "zap-autostrategy") return adapter.zapAutoStrategy();
-    if (a === "zap-select") return adapter.zapSelect(el.dataset.id || "");
     if (a === "myservers") {
       S.screen = "myservers";
       if (!S.namesAsked) { S.namesAsked = true; adapter.poolKeys(); }

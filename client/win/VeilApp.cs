@@ -177,10 +177,6 @@ namespace Veil
                 if (storeTest.Length > 0) { Log("store-test: " + (Store.RoundTripTest() ? "OK" : "FAIL")); return; }
                 string pcTest = ArgOf(Environment.GetCommandLineArgs(), "--poolcodec-test=");
                 if (pcTest.Length > 0) { Log("poolcodec-test: " + (PoolCodecTest() ? "OK" : "FAIL")); return; }
-                string zrTest = ArgOf(Environment.GetCommandLineArgs(), "--zaprel-test=");
-                if (zrTest.Length > 0) { Log("zaprel-test: " + (Zapret.RelaySelfTest() ? "OK" : "FAIL")); return; }
-                string roTest = ArgOf(Environment.GetCommandLineArgs(), "--relayonly-test=");
-                if (roTest.Length > 0) { Log("relayonly-test: " + (Zapret.RelayOnlySelfTest() ? "OK" : "FAIL")); return; }
                 string issTest = ArgOf(Environment.GetCommandLineArgs(), "--issue-test=");
                 if (issTest.Length > 0) { Log("issue-test: " + (PoolIssue.IssueSelfTest() ? "OK" : "FAIL")); return; }
                 string ksCycle = ArgOf(Environment.GetCommandLineArgs(), "--ks-cycle=");
@@ -1194,8 +1190,6 @@ namespace Veil
 
     class Core
     {
-        public bool ZapPausedByTun = false;   // zapret переведён в relay-only ради TUN (вернуть полный при отключении)
-
         public string Note = "";   // что показать вместо «рукопожатие»""".replace('"""','')
         public readonly List<Profile> Profiles = Store.Load();
         public string State = "disconnected";
@@ -1229,43 +1223,11 @@ namespace Veil
         {
             if (Profiles.Count == 0) { State = "error"; return; }
             Profile p = Current;
-            // Первое плечо клиент→РУ на портах каскадного релея режется ТСПУ
-            // волнами: desync-им их. Перезапускаем свой zapret под новые порты
-            // ДО killswitch (иначе пробы стратегии не пройдут). Чужой zapret
-            // (Zapret Client) не трогаем — veil с ним не уживается, см. лог.
-            Zapret.RelayPorts = p.Ports != null ? string.Join(",", p.Ports) : "";
-            if (Zapret.IsRunning && !Zapret.ForeignRunning)
-            {
-                try
-                {
-                    string cur = Zapret.RunningStrategy;
-                    Zapret.Stop();
-                    if (cur.Length > 0) Zapret.Start(cur); else Zapret.StartBest();
-                }
-                catch (Exception ex) { Program.Log("zapret: перезапуск под порты релея — " + ex.Message); }
-            }
             State = "connecting";
             KillSwitch.Engage();   // fail-closed на время подключения
             try
             {
                 ApplyRuExit(p);
-                // TUN: полный zapret перехватывает 443 и ломает tun2socks (трафик
-                // wintun-адаптера). Вместо него — урезанный winws ТОЛЬКО на порты
-                // релея: десинхронизирует первое плечо клиент→РУ на физическом
-                // интерфейсе, не трогая трафик TUN. Проверено вживую: 10 МБ/с, exit SE.
-                if (Settings.Tun)
-                {
-                    try
-                    {
-                        Zapret.StartRelayOnly(Zapret.RelayPorts);
-                        ZapPausedByTun = true;
-                        Program.Log("zapret: TUN — winws только на порты релея (" + Zapret.RelayPorts + ")");
-                    }
-                    catch (Exception zx)
-                    {
-                        Program.Log("zapret: relay-only для TUN не запущен — " + zx.Message);
-                    }
-                }
                 Engine.WriteIni(p);
                 // Волны блокировок: одна неудачная попытка не значит «нет связи».
                 // Пробуем до 4 раз с паузой, каждый раз заново перебирая порты.
@@ -1369,20 +1331,6 @@ namespace Veil
             Proc = null;
             SysProxy.Disable();
             if (State == "connected" || State == "connecting") State = "disconnected";
-
-            // zapret был в relay-only ради TUN — возвращаем полную стратегию, туннеля больше нет
-            if (ZapPausedByTun)
-            {
-                ZapPausedByTun = false;
-                ThreadPool.QueueUserWorkItem(delegate {
-                    try
-                    {
-                        string id = Zapret.StartBest();
-                        Program.Log("zapret: возвращён после TUN · " + id);
-                    }
-                    catch (Exception ex) { Program.Log("zapret: вернуть после TUN не удалось — " + ex.Message); }
-                });
-            }
         }
 
         // жёсткое убийство клиента не даёт ему убрать маршрут — чистим сами
@@ -1558,7 +1506,6 @@ namespace Veil
                 FormClosing += delegate
                 {
                     if (tray != null) tray.Visible = false;
-                    try { if (Zapret.IsRunning) Zapret.Stop(); } catch { }
                 };
             }
             catch (Exception ex) { Program.Log("tray: " + ex.Message); }
@@ -1662,9 +1609,6 @@ namespace Veil
                     probeTimer.Start();
                     Program.Log("step: navigate done");
             StartSubRefresh();                     // подписки: сразу и потом раз в 6 часов
-            zapList = Zapret.Strategies();
-            zapResults = Zapret.LoadResults();
-            Zapret.StopStale();
             ThreadPool.QueueUserWorkItem(delegate {
                 try
                 {
@@ -1682,7 +1626,7 @@ namespace Veil
                         appPatch = mp.Success ? mp.Groups[1].Value : "";
                         if (mu.Success) appUrl = mu.Groups[1].Value;
                         if (ms.Success) appSha = ms.Groups[1].Value.ToLowerInvariant();
-                        if (appLatest.Length > 0 && Zapret.IsNewer(appLatest, Program.AppVersion))
+                        if (appLatest.Length > 0 && IsNewerVersion(appLatest, Program.AppVersion))
                         {
                             toastOk = true;
                             toastText = "Доступна версия veil " + appLatest;
@@ -1694,97 +1638,6 @@ namespace Veil
                 }
                 catch (Exception ex) { Program.Log("app update check: " + ex.Message); }
             });
-
-            ThreadPool.QueueUserWorkItem(delegate {
-                try
-                {
-                    if (!Zapret.Installed) return;
-                    Zapret.Release rel = Zapret.Latest();
-                    zapLatest = rel.Version;
-                    if (Zapret.IsNewer(rel.Version, Zapret.Version))
-                        Program.Log("zapret: доступна версия " + rel.Version + " (стоит " + Zapret.Version + ")");
-                    else
-                        Program.Log("zapret: версия " + Zapret.Version + " — последняя");
-                    PushSafe();
-                }
-                catch (Exception ex) { Program.Log("zapret version check: " + ex.Message); }
-            });
-
-            // Сторож запрета: пока он включён, раз в минуту проверяем, что YouTube
-            // реально открывается. Перестал — подбираем рабочую стратегию заново.
-            zapWatch = new System.Windows.Forms.Timer();
-            zapWatch.Interval = 60000;
-            zapWatch.Tick += delegate
-            {
-                if (zapBusy || !autoZap) return;
-                if (Settings.Tun && (core.State == "connected" || core.State == "connecting")) return;   // TUN и запрет несовместимы
-                ThreadPool.QueueUserWorkItem(delegate {
-                    try
-                    {
-                        if (!Zapret.IsRunning)
-                        {
-                            // winws мог осиротеть (proc потерян, pid=0), но desync ещё
-                            // работает. Если проба проходит и winws одиночный — присваиваем
-                            // его, а не плодим ошибки «ни одна стратегия» каждую минуту.
-                            if (Zapret.QuickOk() && Zapret.AdoptRunning())
-                            {
-                                zapFails = 0;
-                                zapStatus = "Запрет включён · " + Zapret.RunningStrategy;
-                                Program.Log("zapret watchdog: присвоен работающий winws");
-                                PushSafe();
-                                return;
-                            }
-                            zapStatus = "Запрет отвалился — поднимаю заново…"; PushSafe();
-                            string id = Zapret.StartBest();
-                            zapStatus = "Запрет включён · " + id;
-                            zapFails = 0;
-                            PushSafe();
-                            return;
-                        }
-                        if (Zapret.QuickOk()) { zapFails = 0; return; }
-                        zapFails++;
-                        if (zapFails < 2) return;
-                        zapFails = 0;
-                        zapStatus = "Стратегия перестала работать — подбираю другую…"; PushSafe();
-                        string best = Zapret.StartBest();
-                        zapStatus = "Переключился на " + best;
-                        Program.Log("zapret watchdog: переключение на " + best);
-                    }
-                    catch (Exception ex) { zapStatus = "Сторож: " + ex.Message; Program.Log("zapret watchdog: " + ex); }
-                    PushSafe();
-                });
-            };
-            zapWatch.Start();
-            string zapElevate = Program.ArgOf(Environment.GetCommandLineArgs(), "--zap-elevate=");
-            if (zapElevate.Length > 0)
-            {
-                ThreadPool.QueueUserWorkItem(delegate {
-                    try
-                    {
-                        Zapret.Start(zapElevate);
-                        Zapret.StateSet("strategy", zapElevate);
-                        autoZap = true;
-                        zapStatus = "Запрет включён · " + zapElevate;
-                        Program.Log("zapret elevate-start: " + zapElevate);
-                    }
-                    catch (Exception ex) { zapStatus = "Запрет не запустился: " + ex.Message; Program.Log("zapret elevate-start: " + ex); }
-                    PushSafe();
-                });
-            }
-            if (Zapret.Autoconnect && Zapret.Installed && !string.IsNullOrEmpty(Zapret.SelectedStrategy))
-            {
-                ThreadPool.QueueUserWorkItem(delegate {
-                    try
-                    {
-                        Zapret.Start(Zapret.SelectedStrategy);
-                        autoZap = true;
-                        zapStatus = "Запрет включён · " + Zapret.SelectedStrategy;
-                        Program.Log("zapret autoconnect: " + Zapret.SelectedStrategy);
-                    }
-                    catch (Exception ex) { zapStatus = "Автозапуск запрета не удался: " + ex.Message; Program.Log("zapret autoconnect: " + ex); }
-                    PushSafe();
-                });
-            }
 
                     bool pasteKey = false;
                     foreach (string a0 in Environment.GetCommandLineArgs()) if (a0 == "--paste-key") pasteKey = true;
@@ -1968,104 +1821,6 @@ namespace Veil
                     PushSafe();
                 });
             }
-            else if (cmd == "zap-install")
-            {
-                if (zapBusy) return;
-                zapBusy = true; zapStatus = "Проверяю релиз…"; PushSafe();
-                bool force = (Json(raw, "force") ?? "") == "true";
-                ThreadPool.QueueUserWorkItem(delegate {
-                    try
-                    {
-                        zapStatus = "Проверяю версию…"; PushSafe();
-                        Zapret.Release rel = Zapret.Latest();
-                        zapLatest = rel.Version;
-                        if (Zapret.Installed && !force && !Zapret.IsNewer(rel.Version, Zapret.Version))
-                        {
-                            zapStatus = "Уже последняя версия " + Zapret.Version;
-                            zapBusy = false;
-                            PushSafe();
-                            return;
-                        }
-                        string v = Zapret.Install(delegate(string what) { zapStatus = what; PushSafe(); });
-                        zapStatus = "Установлено " + v;
-                        zapList = Zapret.Strategies();
-                        zapResults.Clear();
-                    }
-                    catch (Exception ex) { zapStatus = "Ошибка установки: " + ex.Message; Program.Log("zapret install: " + ex); }
-                    zapBusy = false;
-                    PushSafe();
-                });
-            }
-            else if (cmd == "zap-refresh")
-            {
-                zapList = Zapret.Strategies();
-                PushSafe();
-            }
-            else if (cmd == "zap-toggle")
-            {
-                ThreadPool.QueueUserWorkItem(delegate {
-                    try
-                    {
-                        if (Zapret.IsRunning)
-                        {
-                            Zapret.Stop();
-                            zapStatus = "Запрет выключен";
-                        }
-                        else if (Settings.Tun && (core.State == "connected" || core.State == "connecting"))
-                        {
-                            zapStatus = "Пока туннель в TUN-режиме, запрет не запускается: выключи TUN или отключись";
-                            autoZap = false;
-                            PushSafe();
-                            return;
-                        }
-                        else
-                        {
-                            string id = Json(raw, "id");
-                            if (string.IsNullOrEmpty(id) && Zapret.StateGet("autostrategy") != "0")
-                            {
-                                zapStatus = "Подбираю рабочую стратегию…"; PushSafe();
-                                id = Zapret.StartBest();
-                                Zapret.StateSet("strategy", id);
-                                autoZap = true;
-                                zapStatus = "Запрет включён · " + id;
-                                PushSafe();
-                                return;
-                            }
-                            if (string.IsNullOrEmpty(id)) id = Zapret.SelectedStrategy;
-                            if (string.IsNullOrEmpty(id) && zapList.Count > 0) id = zapList[0].Id;
-                            if (string.IsNullOrEmpty(id)) throw new InvalidOperationException("нет стратегий — сначала установи");
-                            if (!IsAdmin() && !Program.NoElevate)
-                            {
-                                zapStatus = "Нужны права администратора — перезапускаю приложение";
-                                PushSafe();
-                                if (TryElevateForZapret(id)) return;
-                            }
-                            zapStatus = "Запускаю " + id + "…"; PushSafe();
-                            Zapret.Start(id);
-                            Zapret.StateSet("strategy", id);
-                            autoZap = true;
-                            zapStatus = "Запрет включён · " + id;
-                        }
-                    }
-                    catch (Exception ex) { zapStatus = "Ошибка: " + ex.Message; Program.Log("zapret toggle: " + ex); }
-                    autoZap = Zapret.IsRunning;
-                    PushSafe();
-                });
-            }
-            else if (cmd == "zap-autostrategy")
-            {
-                bool on = Zapret.StateGet("autostrategy") != "0";
-                Zapret.StateSet("autostrategy", on ? "0" : "1");
-                zapStatus = on ? "Авто-подбор выключен" : "Авто-подбор включён";
-                PushSafe();
-            }
-            else if (cmd == "zap-select")
-            {
-                string id = Json(raw, "id") ?? "";
-                Zapret.StateSet("strategy", id);
-                zapStatus = "Выбрана " + id;
-                PushSafe();
-            }
             else if (cmd == "app-update")
             {
                 if (appUpdating) return;
@@ -2162,50 +1917,6 @@ namespace Veil
                 string u = Json(raw, "url") ?? "";
                 try { if (u.StartsWith("http")) Process.Start(new ProcessStartInfo(u) { UseShellExecute = true }); }
                 catch (Exception ex) { Program.Log("open-url: " + ex.Message); }
-            }
-            else if (cmd == "zap-autoconnect")
-            {
-                Zapret.StateSet("autoconnect", Zapret.Autoconnect ? "0" : "1");
-                PushSafe();
-            }
-            else if (cmd == "zap-check")
-            {
-                if (zapBusy) return;
-                zapBusy = true; zapResults.Clear(); zapStatus = "Проверяю стратегии…"; PushSafe();
-                ThreadPool.QueueUserWorkItem(delegate {
-                    try
-                    {
-                        bool wasRunning = Zapret.IsRunning;
-                        string prev = Zapret.SelectedStrategy;
-                        List<Zapret.Result> res = Zapret.CheckAll(delegate(Zapret.Strategy s, int i, int n) {
-                            zapProgress = (i + 1) + " из " + n + " · " + s.Name;
-                            zapStatus = zapProgress;
-                            PushSafe();
-                        });
-                        foreach (Zapret.Result r in res)
-                        {
-                            zapResults[r.Id] = r;
-                            Program.Log("zapret check: " + r.Id +
-                                " · youtube " + r.Youtube.Desc +
-                                " · discord " + r.Discord.Desc +
-                                " · icmp " + r.PingMs + " мс " + r.PingPassed + "/" + r.PingTotal +
-                                " · проверок " + r.ChecksOk + "/" + r.ChecksTotal +
-                                " · " + r.Status);
-                        }
-                        Zapret.Result best = Zapret.Best(res);
-                        int okCount = res.FindAll(x => x.Ok).Count;
-                        Zapret.SaveResults(zapResults);
-                        zapStatus = "Работают " + okCount + " из " + res.Count + (best != null ? " · лучшая: " + best.Name : "");
-                        if (best != null)
-                        {
-                            Zapret.StateSet("strategy", best.Id);
-                            if (wasRunning || !string.IsNullOrEmpty(prev)) { Zapret.Start(best.Id); autoZap = true; zapStatus += " · включена"; }
-                        }
-                    }
-                    catch (Exception ex) { zapStatus = "Ошибка проверки: " + ex.Message; Program.Log("zapret check: " + ex); }
-                    zapBusy = false; zapProgress = "";
-                    PushSafe();
-                });
             }
             else if (cmd == "clip-write")
             {
@@ -2589,30 +2300,26 @@ namespace Veil
             catch { return false; }
         }
 
+        // Сравнение версий: a новее b, по компонентам (int). Без внешних зависимостей.
+        private static bool IsNewerVersion(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a)) return false;
+            if (string.IsNullOrEmpty(b)) return true;
+            string[] x = a.TrimStart('v', 'V').Split('.');
+            string[] y = b.TrimStart('v', 'V').Split('.');
+            for (int i = 0; i < Math.Max(x.Length, y.Length); i++)
+            {
+                int u = 0, w = 0;
+                if (i < x.Length) int.TryParse(System.Text.RegularExpressions.Regex.Replace(x[i], "[^0-9].*$", ""), out u);
+                if (i < y.Length) int.TryParse(System.Text.RegularExpressions.Regex.Replace(y[i], "[^0-9].*$", ""), out w);
+                if (u != w) return u > w;
+            }
+            return false;
+        }
+
         // Push вызывается и из фоновых потоков — WebView2 требует UI-поток
         // TUN требует прав администратора: перезапускаемся с повышением сами,
         // вместо того чтобы просить пользователя «запусти от админа».
-        // Запрет работает через winws.exe, а ему нужны права администратора.
-        bool TryElevateForZapret(string strategy)
-        {
-            if (IsAdmin() || Program.NoElevate) return false;
-            try
-            {
-                string self = System.Reflection.Assembly.GetExecutingAssembly().Location;
-                Process.Start(new ProcessStartInfo(self, "--zap-elevate=\"" + strategy + "\"") { UseShellExecute = true, Verb = "runas" });
-                Program.Log("elevate: перезапуск с правами администратора (запрет " + strategy + ")");
-                Application.Exit();
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Program.Log("elevate zapret: " + ex.Message);
-                zapStatus = "Без прав администратора запрет не запустится";
-                PushSafe();
-                return false;
-            }
-        }
-
         bool TryElevateForTun()
         {
             if (!Settings.Tun || IsAdmin() || Program.NoElevate) return false;
@@ -2780,16 +2487,8 @@ namespace Veil
         List<PoolHost> poolHosts = PoolRegistry.Load();
         string poolKeyMsg = "", poolIssuedKey = "", poolBase = "";
         NotifyIcon tray;
-        bool zapBusy = false;
-        bool autoZap = false;
-        int zapFails = 0;
-        string zapLatest = "";
         string appLatest = "", appUrl = "", appSha = "", appPatch = "";
         bool appUpdating = false;
-        System.Windows.Forms.Timer zapWatch;
-        string zapStatus = "", zapProgress = "";
-        List<Zapret.Strategy> zapList = new List<Zapret.Strategy>();
-        Dictionary<string, Zapret.Result> zapResults = new Dictionary<string, Zapret.Result>();
         int toastSeq = 0;
         bool toastOk = true;
         string toastText = "";
@@ -2946,59 +2645,9 @@ namespace Veil
             sb.Append(",\"app\":{\"version\":\"").Append(Esc(Program.AppVersion)).Append("\"")
               .Append(",\"latest\":\"").Append(Esc(appLatest)).Append("\"")
               .Append(",\"url\":\"").Append(Esc(appUrl)).Append("\"")
-              .Append(",\"updateAvailable\":").Append(appLatest.Length > 0 && Zapret.IsNewer(appLatest, Program.AppVersion) ? "true" : "false")
+              .Append(",\"updateAvailable\":").Append(appLatest.Length > 0 && IsNewerVersion(appLatest, Program.AppVersion) ? "true" : "false")
               .Append(",\"updating\":").Append(appUpdating ? "true" : "false")
               .Append("}");
-            sb.Append(",\"zap\":{");
-            string bestId = null;
-            {
-                int bestScore = int.MaxValue;
-                foreach (var kv in zapResults)
-                    if (kv.Value.Ok && (kv.Value.Youtube.Ms + kv.Value.Discord.Ms) < bestScore)
-                    { bestScore = kv.Value.Youtube.Ms + kv.Value.Discord.Ms; bestId = kv.Key; }
-            }
-            sb.Append("\"installed\":").Append(Zapret.Installed ? "true" : "false");
-            sb.Append(",\"version\":\"").Append(Esc(Zapret.Version)).Append("\"");
-            sb.Append(",\"running\":").Append(Zapret.IsRunning ? "true" : "false");
-            sb.Append(",\"strategy\":\"").Append(Esc(Zapret.RunningStrategy.Length > 0 ? Zapret.RunningStrategy : Zapret.SelectedStrategy)).Append("\"");
-            sb.Append(",\"autoconnect\":").Append(Zapret.Autoconnect ? "true" : "false");
-            sb.Append(",\"latest\":\"").Append(Esc(zapLatest)).Append("\"");
-            sb.Append(",\"updateAvailable\":").Append(Zapret.IsNewer(zapLatest, Zapret.Version) ? "true" : "false");
-            sb.Append(",\"blockedByTun\":").Append(Settings.Tun && (core.State == "connected" || core.State == "connecting") ? "true" : "false");
-            sb.Append(",\"pausedByTun\":").Append(core.ZapPausedByTun ? "true" : "false");
-            sb.Append(",\"autoStrategy\":").Append(Zapret.StateGet("autostrategy") != "0" ? "true" : "false");
-            sb.Append(",\"busy\":").Append(zapBusy ? "true" : "false");
-            sb.Append(",\"status\":\"").Append(Esc(zapStatus)).Append("\"");
-            sb.Append(",\"best\":\"").Append(Esc(bestId ?? "")).Append("\"");
-            sb.Append(",\"progress\":\"").Append(Esc(zapProgress)).Append("\"");
-            sb.Append(",\"strategies\":[");
-            for (int i = 0; i < zapList.Count; i++)
-            {
-                if (i > 0) sb.Append(',');
-                Zapret.Result r;
-                zapResults.TryGetValue(zapList[i].Id, out r);
-                sb.Append("{\"id\":\"").Append(Esc(zapList[i].Id)).Append("\",\"name\":\"").Append(Esc(zapList[i].Name)).Append("\"");
-                if (r != null)
-                {
-                    sb.Append(",\"ok\":").Append(r.Ok ? "true" : "false");
-                    sb.Append(",\"desc\":\"").Append(Esc(r.Status)).Append("\"");
-                    sb.Append(",\"yt\":\"").Append(Esc(r.Youtube.Desc)).Append("\"");
-                    sb.Append(",\"dc\":\"").Append(Esc(r.Discord.Desc)).Append("\"");
-                    sb.Append(",\"icmp\":\"").Append(Esc(r.IcmpText)).Append("\"");
-                    sb.Append(",\"checks\":\"").Append(r.ChecksOk).Append("/").Append(r.ChecksTotal).Append("\"");
-                    sb.Append(",\"ytCode\":").Append(r.Youtube.Code);
-                    sb.Append(",\"ytMs\":").Append(r.Youtube.Ms);
-                    sb.Append(",\"ytPass\":").Append(r.Youtube.Passed).Append(",\"ytTotal\":").Append(r.Youtube.Total);
-                    sb.Append(",\"dcCode\":").Append(r.Discord.Code);
-                    sb.Append(",\"dcMs\":").Append(r.Discord.Ms);
-                    sb.Append(",\"dcPass\":").Append(r.Discord.Passed).Append(",\"dcTotal\":").Append(r.Discord.Total);
-                    sb.Append(",\"checksOk\":").Append(r.ChecksOk).Append(",\"checksTotal\":").Append(r.ChecksTotal);
-                    sb.Append(",\"best\":").Append(bestId != null && bestId == zapList[i].Id ? "true" : "false");
-                    sb.Append(",\"score\":").Append(r.Ok ? (r.Youtube.Ms + r.Discord.Ms) : 99999);
-                }
-                sb.Append("}");
-            }
-            sb.Append("]}");
             sb.Append(",\"toast\":{\"seq\":").Append(toastSeq).Append(",\"ok\":").Append(toastOk ? "true" : "false")
               .Append(",\"text\":\"").Append(Esc(toastText)).Append("\"}");
             sb.Append(",\"series\":[");
